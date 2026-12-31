@@ -1,0 +1,238 @@
+/// The site's routes and its one page: a typed memo, plain white, set in Space Mono with a little
+/// teal.
+namespace about_site
+
+@derive(http.Api)
+pub service Site {
+    /// The about page.
+    @http.get(path: "/", public: true)
+    fn home() -> http.Response
+
+    /// The stylesheet and fonts.
+    @http.get(path: "/assets/*path", public: true)
+    @http.request(req)
+    fn asset(path: str, req: http.Request) -> http.Response
+}
+
+pub layer SiteLive: Site needs { plasma.web.Assets } {
+    fn home() -> http.Response { about_page() }
+
+    fn asset(path: str, req: http.Request) -> http.Response { plasma.web.Assets.respond(path, req) }
+}
+
+/// What the page says.
+priv struct Profile {
+    name: str,
+    tagline: str,
+    bio: Vec<Vec<Bit>>,
+    mcp: Vec<Project>,
+    blood: Vec<Project>,
+    links: Vec<Link>,
+}
+
+/// A run of bio text, linked to `href` unless `href` is empty.
+priv struct Bit {
+    text: str,
+    href: str,
+}
+
+priv fn plain(text: str) -> Bit { Bit { text: text.clone(), href: "" } }
+
+priv fn linked(text: str, href: str) -> Bit { Bit { text: text.clone(), href: href.clone() } }
+
+/// Something Dave made: its name, where it lives, and one line on what it is.
+priv struct Project {
+    name: str,
+    href: str,
+    about: str,
+}
+
+/// A place to find Dave: the name of its icon, the URL, and the label screen readers and tooltips
+/// give it.
+priv struct Link {
+    file: str,
+    href: str,
+    label: str,
+}
+
+priv fn profile() -> Profile {
+    Profile {
+        name: "Dave Bettin",
+        tagline: "Co-founder and CTO of TagniFi. I also work on various MCP projects.",
+        bio: [
+            [
+                plain("I'm a co-founder and the CTO of "),
+                linked("TagniFi", "https://tagnifi.com"),
+                plain(". We help private company and business valuation professionals value companies with "),
+                linked("Search", "https://tagnifi.com/search"),
+                plain(", "),
+                linked("Spread", "https://tagnifi.com/spread"),
+                plain(" and "),
+                linked("Excel", "https://tagnifi.com/excel"),
+                plain("."),
+            ],
+            [
+                plain("Home is the Portland, Oregon metro area. I'm married to the best wife there is, and I'm a dad to five kids."),
+            ],
+            [
+                plain("Most of my spare cycles go to the "),
+                linked("Model Context Protocol", "https://modelcontextprotocol.io"),
+                plain(". I write "),
+                linked("MCP Bits", "https://mcpbits.substack.com"),
+                plain(", a weekly newsletter on the spec, its SDKs and working groups, and I built "),
+                linked("MCP spec yet?", "https://mcpspecyet.org"),
+                plain(", a board that tracks every MCP feature from draft to core."),
+            ],
+            [
+                plain("Lately I'm building in "),
+                linked("Blood", "https://github.com/anomalyco/blood"),
+                plain(": "),
+                linked("A Bloody MCP SDK", "https://github.com/dbettin/bloody-mcp"),
+                plain(", and "),
+                linked("Blood Docs", "https://blooddocs.dev"),
+                plain(", unofficial docs with a "),
+                linked("tour", "https://tour.blooddocs.dev"),
+                plain(", a "),
+                linked("lab", "https://lab.blooddocs.dev"),
+                plain(" to run code in the browser, and the whole standard library. I also made "),
+                linked("Blood Vials", "https://blooddocs.dev/packages/"),
+                plain(", the Blood package browser."),
+            ],
+        ],
+        mcp: [
+            Project { name: "MCP Bits", href: "https://mcpbits.substack.com", about: "A weekly newsletter on the MCP spec, its SDKs and working groups." },
+            Project { name: "MCP spec yet?", href: "https://mcpspecyet.org", about: "Every MCP feature by stage, from draft to core, with which SDKs support it." },
+            Project { name: "A Bloody MCP SDK", href: "https://github.com/dbettin/bloody-mcp", about: "MCP servers and clients in Blood, over stdio and HTTP. Passes the official conformance suite." },
+            Project { name: "Bloody MCP docs", href: "https://mcp.blooddocs.dev", about: "Guides and the API reference for the SDK." },
+            Project { name: "Blood Docs MCP server", href: "https://blooddocs.dev/mcp.html", about: "Connect an agent to the Blood docs, served with the SDK." },
+        ],
+        blood: [
+            Project { name: "Blood Docs", href: "https://blooddocs.dev", about: "Unofficial Blood docs: a tour, the standard library and tested examples." },
+            Project { name: "Blood tour", href: "https://tour.blooddocs.dev", about: "Short lessons, each with a program you can edit and run." },
+            Project { name: "Blood Lab", href: "https://lab.blooddocs.dev", about: "Write and run Blood in the browser." },
+            Project { name: "Blood Vials", href: "https://blooddocs.dev/packages/", about: "The Blood package browser: search over 16,000 packages, with a page and a score for each." },
+            Project { name: "hemopedia", href: "https://github.com/dbettin/hemopedia", about: "API docs for any Blood project, the way cargo doc does it for Rust." },
+        ],
+        links: [
+            Link { file: "github", href: "https://github.com/dbettin", label: "GitHub" },
+            Link { file: "x", href: "https://x.com/dbettin", label: "X" },
+            Link { file: "bluesky", href: "https://bsky.app/profile/dbettin.bsky.social", label: "Bluesky" },
+            Link { file: "linkedin", href: "https://www.linkedin.com/in/dave-bettin-5381511/", label: "LinkedIn" },
+            Link { file: "substack", href: "https://substack.com/@davebettin", label: "Substack" },
+            Link { file: "tagnifi", href: "https://tagnifi.com", label: "TagniFi" },
+        ],
+    }
+}
+
+priv fn about_page() -> http.Response {
+    let p: Profile = profile()
+    let head: web.Head = web.Head.new(p.name)
+    head.meta("description", "About ${p.name}.")
+    head.stylesheet("/assets/site.css")
+    let v: web.View<web.NoMsg> = web.View.new<web.NoMsg>()
+    v.div { v =>
+        v.class("page")
+        v.main_el { v => memo(mut v, p) }
+        v.footer { v =>
+            v.text("davebettin.com · ")
+            v.a("https://github.com/dbettin/davebettin.com") { v => v.text("view source on GitHub") }
+        }
+    }
+    plasma.web.render(move head, v)
+}
+
+/// The page as a typed memo on a character grid: a bordered table for the heading, then the bio and a
+/// square-bulleted list.
+priv fn memo(mut v: web.View<web.NoMsg>, p: Profile) {
+    v.table { v =>
+        v.class("memohead")
+        v.tbody { v =>
+            v.tr { v =>
+                v.th { v =>
+                    v.attr("colspan", "2")
+                    v.h1 { v => v.text(p.name) }
+                }
+            }
+            memo_row(mut v, "what", p.tagline)
+            memo_row(mut v, "site", "davebettin.com")
+            memo_row(mut v, "updated", "2026-12-31")
+            v.tr { v =>
+                v.td { v => v.text("see") }
+                v.td { v =>
+                    v.a("#mcp") { v => v.text("mcp") }
+                    v.text(" · ")
+                    v.a("#blood") { v => v.text("blood") }
+                    v.text(" · ")
+                    v.a("#elsewhere") { v => v.text("elsewhere") }
+                }
+            }
+        }
+    }
+    v.h2 { v => v.text("About") }
+    for para in p.bio {
+        v.p { v =>
+            for b in para {
+                if b.href == "" { v.text(b.text) } else { v.a(b.href) { v => v.text(b.text) } }
+            }
+        }
+    }
+    v.hr()
+    v.h2 { v =>
+        v.id("projects")
+        v.text("Projects")
+    }
+    projects(mut v, "mcp", "MCP", p.mcp)
+    projects(mut v, "blood", "Blood", p.blood)
+    v.hr()
+    v.h2 { v =>
+        v.id("elsewhere")
+        v.text("Elsewhere")
+    }
+    v.ul { v =>
+        v.class("iconlist")
+        for l in p.links {
+            v.li { v =>
+                v.a(l.href) { v =>
+                    v.aria_label(l.label)
+                    v.title_attr(l.label)
+                    icon(mut v, l.file)
+                }
+            }
+        }
+    }
+}
+
+/// One group of projects, under a heading other pages can link to as `#id`.
+priv fn projects(mut v: web.View<web.NoMsg>, id: str, title: str, list: Vec<Project>) {
+    v.h3 { v =>
+        v.id(id)
+        icon(mut v, id)
+        v.text(title)
+    }
+    v.ul { v =>
+        v.class("squares projects")
+        for pr in list {
+            v.li { v =>
+                v.a(pr.href) { v => v.text(pr.name) }
+                v.span { v => v.text(" - ${pr.about}") }
+            }
+        }
+    }
+}
+
+/// The small teal icon named `name`, from `static/icons`.
+priv fn icon(mut v: web.View<web.NoMsg>, name: str) {
+    v.span { v =>
+        v.class("icon")
+        v.aria_hidden()
+        v.style_attr("--icon: url(/assets/icons/${name}.svg)")
+    }
+}
+
+/// A row of the memo's heading table.
+priv fn memo_row(mut v: web.View<web.NoMsg>, key: str, val: str) {
+    v.tr { v =>
+        v.td { v => v.text(key) }
+        v.td { v => v.text(val) }
+    }
+}

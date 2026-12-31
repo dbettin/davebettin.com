@@ -1,0 +1,394 @@
+/// Per-endpoint limits: [[RateLimit]] (.NET's `AddRateLimiter`, `RequireRateLimiting` and
+/// `DisableRateLimiting`) and [[RequestTimeouts]] (`AddRequestTimeouts`, `WithRequestTimeout`).
+/// Rules name endpoints as `plasma.authz` rules do: by the `@derive(http.Api)` operation, or by
+/// a route group, which covers every endpoint at or below a path on segment boundaries. A rule
+/// naming an operation or group the API doesn't have refuses to start.
+namespace plasma.harden
+
+/// What a rate-limit policy counts requests by.
+@derive(Copy, Eq, Show)
+pub enum Partition {
+    /// The client's address from [[ClientInfo]]. IPv6 clients count by their `/64` network,
+    /// since one host can use any address in it. Requests with no known address share a bucket.
+    ClientAddress,
+    /// The authenticated caller, by scheme and subject. Anonymous callers and failed
+    /// credentials count by address, as [[Partition.ClientAddress]].
+    Principal,
+}
+
+/// A named limit, like a .NET token bucket policy: each partition may make `permits` requests
+/// at once, then one more every `window_ms / permits`, so `permits` per `window_ms` on average.
+pub struct RateLimitPolicy {
+    pub name: str,
+    pub permits: u64,
+    pub window_ms: u64,
+    pub partition: Partition = .ClientAddress,
+}
+
+/// Attaches a policy to endpoints, or exempts an endpoint from rate limiting.
+@derive(Eq, Show)
+pub struct RateLimitRule {
+    /// The `@derive(http.Api)` operation this rule covers, or `""`.
+    pub operation: str = "",
+    /// The route group this rule covers, or `""`.
+    pub group: str = "",
+    /// The policy, or `""` with `exempt`.
+    pub policy: str = "",
+    pub exempt: bool = false,
+}
+
+/// `.RequireRateLimiting(policy)` on the endpoint for `operation`.
+pub fn limit(operation: str, policy: str) -> RateLimitRule {
+    RateLimitRule { operation: operation.clone(), policy: policy.clone() }
+}
+
+/// `MapGroup(group).RequireRateLimiting(policy)`: every endpoint under the path `group`.
+pub fn limit_group(group: str, policy: str) -> RateLimitRule {
+    RateLimitRule { group: group.clone(), policy: policy.clone() }
+}
+
+/// `.DisableRateLimiting()` on the endpoint for `operation`: no policy applies to it, the
+/// global one included.
+pub fn no_limit(operation: str) -> RateLimitRule {
+    RateLimitRule { operation: operation.clone(), exempt: true }
+}
+
+/// The policies and the rules that attach them.
+pub struct RateLimitOptions {
+    pub policies: Vec<RateLimitPolicy> = [],
+    pub rules: Vec<RateLimitRule> = [],
+    /// A policy every request counts against, routed or not, before its endpoint's policies
+    /// (.NET's `GlobalLimiter`). `""` for none.
+    pub global: str = "",
+    /// The most partitions each policy tracks. At the cap, idle ones are forgotten; when none
+    /// are idle, requests from new partitions get `429`.
+    pub max_keys: u64 = 100_000,
+}
+
+/// Where rate-limit counters live. Provide one store for the whole process, around
+/// `plasma.host.serve_parallel`, so every server thread counts against the same limits.
+pub shareable service RateLimitStore {
+    /// Takes one permit from `key`'s bucket under `policy` at `now_ns`. Answers `0` when it was
+    /// there, or how many nanoseconds until it will be.
+    fn take(policy: str, key: str, now_ns: u64) -> u64
+
+    /// Whether this store has a bucket set for `policy`.
+    fn has(policy: str) -> bool
+}
+
+/// Counters in memory, one `ratelimit.ShardedKeyedLimiter` per policy in `options`, safe to
+/// share between threads. Pass it the same options as [[RateLimit]].
+pub layer RateLimitStore.Memory(options: RateLimitOptions): RateLimitStore fails { ConfigError } {
+    let policies: Vec<RateLimitPolicy> = checked_policies(options)?
+    let limiters: Vec<ratelimit.ShardedKeyedLimiter<str>> = new_limiters(options)?
+    defer release_limiters(move limiters)
+
+    fn take(policy: str, key: str, now_ns: u64) -> u64 {
+        // An unknown policy can't be counted, so it admits nothing; RateLimit refuses to start
+        // before that can happen.
+        let .Some(i) = policy_index(policies, policy) else { return std.u64.MAX }
+        let decided: Result<ratelimit.Decision, ratelimit.Error> = try limiters[i].check_str_n(key, now_ns, 1)
+        match decided {
+            .Ok(.Allowed) => 0,
+            .Ok(.Denied { retry_after_ns }) => std.num.max(retry_after_ns, 1),
+            // Every tracked partition is active: wait for one permit's time.
+            _ => interval_ns(policies[i]),
+        }
+    }
+
+    fn has(policy: str) -> bool { policy_index(policies, policy) is .Some(_) }
+}
+
+/// `UseRateLimiter()`: counts each request against the global policy and its endpoint's
+/// policies in [[RateLimitStore]], and answers `429` with `Retry-After` when one has nothing
+/// left. `Retry-After` is the whole seconds until that policy admits the request again,
+/// rounded up, so a client that waits that long gets through unless it sent something else
+/// meanwhile. Answers from the request head, before the body is read. Provide it after
+/// `plasma.authz.Authorize` and inside [[Cors]], so browsers can read the `429`. Refuses to
+/// start when the store lacks one of the policies.
+pub layer RateLimit(contract: http.ApiContract, options: RateLimitOptions): http.Exchange needs { http.Exchange, RateLimitStore, ClientInfo, plasma.auth.Authenticator, std.sys.Clock } fails { ConfigError } {
+    let plan: LimitPlan = limit_plan(contract, options)?
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let applying: Vec<u64> = plan_policies(plan, meta, req)
+        if applying.is_empty() { return http.Exchange.check_head(meta, req) }
+        let now: u64 = std.sys.Clock.now()
+        for p in applying {
+            let policy: RateLimitPolicy = plan.policies[p].clone()
+            let wait_ns: u64 = RateLimitStore.take(policy.name, partition_key(policy, req), now)
+            if wait_ns > 0 { return http.ExchangeHeadVerdict.Reply(too_many_requests(wait_ns)) }
+        }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+/// A `429` problem telling the client to wait `wait_ns`, rounded up to whole seconds.
+priv fn too_many_requests(wait_ns: u64) -> http.Response {
+    let secs: u64 = (wait_ns + 999_999_999) / 1_000_000_000
+    http.Response.status_problem(429).with_header("Retry-After", "$secs")
+}
+
+/// Each endpoint's policies, worked out once at startup.
+priv struct LimitPlan {
+    policies: Vec<RateLimitPolicy>,
+    global: Option<u64>,
+    routes: Vec<(http.Method, str)>,
+    /// Per route: the policies that apply to it, by index, or `.None` when it is exempt.
+    route_policies: Vec<Option<Vec<u64>>>,
+}
+
+priv fn checked_policies(options: RateLimitOptions) -> Vec<RateLimitPolicy> fails { ConfigError } {
+    let policies: Vec<RateLimitPolicy> = []
+    for p in options.policies {
+        if p.permits == 0 || p.window_ms == 0 {
+            fail ConfigError { message: "rate limit policy '${p.name}' needs permits and window_ms above 0" }
+        }
+        if policy_index(policies, p.name) is .Some(_) { fail ConfigError { message: "two rate limit policies are named '${p.name}'" } }
+        policies.push(RateLimitPolicy { name: p.name.clone(), permits: p.permits, window_ms: p.window_ms, partition: p.partition })
+    }
+    policies
+}
+
+priv fn limit_plan(contract: http.ApiContract, options: RateLimitOptions) -> LimitPlan needs { RateLimitStore } fails { ConfigError } {
+    let policies: Vec<RateLimitPolicy> = checked_policies(options)?
+    for p in policies {
+        if !RateLimitStore.has(p.name) { fail ConfigError { message: "the rate limit store has no policy '${p.name}'" } }
+    }
+    let global: Option<u64> = if options.global.is_empty() { .None } else { .Some(find_policy_index(policies, options.global)?) }
+    for r in options.rules {
+        check_names(contract, r.operation, r.group, "rate limit")?
+        if !r.exempt { let _ = find_policy_index(policies, r.policy)? }
+    }
+    let routes: Vec<(http.Method, str)> = []
+    let route_policies: Vec<Option<Vec<u64>>> = []
+    for ep in contract.endpoints {
+        routes.push((ep.method, ep.path.clone()))
+        let exempt: bool = false
+        let applying: Vec<u64> = []
+        for r in options.rules {
+            if !covers(r.operation, r.group, ep) { continue }
+            if r.exempt {
+                exempt = true
+            } else {
+                let i: u64 = find_policy_index(policies, r.policy)?
+                if !applying.contains(i) { applying.push(i) }
+            }
+        }
+        route_policies.push(if exempt { .None } else { .Some(applying) })
+    }
+    LimitPlan { policies, global, routes, route_policies }
+}
+
+/// The policies a request counts against: the global one, unless its endpoint is exempt, then
+/// its endpoint's.
+priv fn plan_policies(plan: LimitPlan, meta: http.RequestMeta, req: http.Request) -> Vec<u64> {
+    let route: Option<u64> = if meta.match_status == 200 { route_index(plan.routes, req) } else { .None }
+    let endpoint: Vec<u64> = []
+    if route is .Some(i) {
+        match plan.route_policies[i] {
+            .None => return [],
+            .Some(ps) => { for p in ps { endpoint.push(p) } },
+        }
+    }
+    let all: Vec<u64> = []
+    if plan.global is .Some(g) { all.push(g) }
+    for p in endpoint {
+        if !all.contains(p) { all.push(p) }
+    }
+    all
+}
+
+priv fn new_limiters(options: RateLimitOptions) -> Vec<ratelimit.ShardedKeyedLimiter<str>> fails { ConfigError } {
+    let all: Vec<ratelimit.ShardedKeyedLimiter<str>> = Vec.new_linear<ratelimit.ShardedKeyedLimiter<str>>()
+    for p in options.policies {
+        let rate: Result<ratelimit.Rate, ratelimit.Error> = try ratelimit.Rate.per_period(p.permits, std.u64.saturating_mul(p.window_ms, 1_000_000))
+        let made: Result<ratelimit.ShardedKeyedLimiter<str>, ratelimit.Error> = match rate {
+            .Ok(r) => try ratelimit.ShardedKeyedLimiter.new<str>(ratelimit.KeyedConfig { rate: r, burst: p.permits, max_keys: options.max_keys }),
+            .Err(e) => .Err(e),
+        }
+        match move made {
+            .Ok(lim) => all.push_linear(move lim),
+            .Err(_) => {
+                release_limiters(move all)
+                fail ConfigError { message: "rate limit policy '${p.name}' has no valid rate" }
+            },
+        }
+    }
+    all
+}
+
+priv fn release_limiters(move all: Vec<ratelimit.ShardedKeyedLimiter<str>>) {
+    for lim in move all { lim.release() }
+}
+
+/// The time one permit takes to come back under `p`.
+priv fn interval_ns(p: RateLimitPolicy) -> u64 {
+    std.num.max(std.u64.saturating_mul(p.window_ms, 1_000_000) / p.permits, 1)
+}
+
+/// The bucket `req` counts against under `p`.
+priv fn partition_key(p: RateLimitPolicy, req: http.Request) -> str needs { ClientInfo, plasma.auth.Authenticator } {
+    if p.partition is .Principal {
+        if plasma.auth.Authenticator.authenticate(req) is .Success(user) { return "p:${user.scheme}:${user.subject}" }
+    }
+    "a:${address_partition(ClientInfo.of(req).address)}"
+}
+
+/// An IPv4 address itself, or an IPv6 address's `/64` network.
+priv fn address_partition(address: str) -> str {
+    match http.parse_ip(address) {
+        .Some(.V6 { hi, .. }) => "${ip_text(.V6 { hi, lo: 0 })}/64",
+        _ => address.clone(),
+    }
+}
+
+priv fn policy_index(policies: Vec<RateLimitPolicy>, name: str) -> Option<u64> {
+    for i in 0u64..policies.len() {
+        if policies[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_policy_index(policies: Vec<RateLimitPolicy>, name: str) -> u64 fails { ConfigError } {
+    policy_index(policies, name) ?? fail ConfigError { message: "no rate limit policy is named '$name'" }
+}
+
+/// What [[RequestTimeouts]] applies to an endpoint. `timeout_ms` of `0` means no timeout.
+@derive(Eq, Show)
+pub struct TimeoutRule {
+    /// The `@derive(http.Api)` operation this rule covers, or `""`.
+    pub operation: str = "",
+    /// The route group this rule covers, or `""`.
+    pub group: str = "",
+    pub timeout_ms: u64 = 0,
+}
+
+/// `.WithRequestTimeout(ms)` on the endpoint for `operation`.
+pub fn timeout(operation: str, timeout_ms: u64) -> TimeoutRule {
+    TimeoutRule { operation: operation.clone(), timeout_ms }
+}
+
+/// `MapGroup(group).WithRequestTimeout(ms)`: every endpoint under the path `group`.
+pub fn timeout_group(group: str, timeout_ms: u64) -> TimeoutRule {
+    TimeoutRule { group: group.clone(), timeout_ms }
+}
+
+/// `.DisableRequestTimeout()` on the endpoint for `operation`.
+pub fn no_timeout(operation: str) -> TimeoutRule {
+    TimeoutRule { operation: operation.clone() }
+}
+
+/// The default timeout and the rules that override it.
+pub struct TimeoutOptions {
+    /// The timeout of endpoints no rule covers (.NET's `DefaultPolicy`). `0` for none.
+    pub default_ms: u64 = 0,
+    /// Per-endpoint timeouts. An operation's rule beats a group's, and a longer group beats a
+    /// shorter one.
+    pub rules: Vec<TimeoutRule> = [],
+    /// The status of a timed-out request (.NET's `TimeoutStatusCode`).
+    pub status: u16 = 504,
+}
+
+/// `UseRequestTimeouts()`: the time from the request head arriving to the handler returning
+/// must stay within its endpoint's timeout, or the client gets `options.status` instead. Blood
+/// handlers run to completion and can't be cancelled, so the timeout is checked at two points:
+/// before the handler runs, when receiving the body took too long, and so the handler never
+/// runs, and after it returns, when the handler took too long, and so its reply is dropped
+/// though whatever it did stays done, as behind a proxy that timed out. Streamed answers (pulled
+/// bodies, SSE, pipes, upgrades) are left alone once they start. Server-wide limits on slow
+/// reads stay with `http.Config`.
+pub layer RequestTimeouts(contract: http.ApiContract, options: TimeoutOptions): http.Exchange needs { http.Exchange, std.sys.Clock } fails { ConfigError } {
+    let plan: TimeoutPlan = timeout_plan(contract, options)?
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let limit_ms: u64 = if meta.match_status == 200 { endpoint_timeout(plan, req) } else { 0 }
+        if limit_ms == 0 { return http.Exchange.handle(meta, mut req, body) }
+        let deadline: u64 = std.u64.saturating_add(meta.start_ns, std.u64.saturating_mul(limit_ms, 1_000_000))
+        if std.sys.Clock.now() > deadline { return http.Outcome.Reply(http.Response.status_problem(plan.status)) }
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => {
+                if std.sys.Clock.now() > deadline { http.Outcome.Reply(http.Response.status_problem(plan.status)) } else { http.Outcome.Reply(res) }
+            },
+            other => other,
+        }
+    }
+    ..
+}
+
+/// Each endpoint's timeout, worked out once at startup.
+priv struct TimeoutPlan {
+    routes: Vec<(http.Method, str)>,
+    timeouts: Vec<u64>,
+    status: u16,
+}
+
+priv fn timeout_plan(contract: http.ApiContract, options: TimeoutOptions) -> TimeoutPlan fails { ConfigError } {
+    if options.status < 400 || options.status > 599 {
+        fail ConfigError { message: "request timeout status ${options.status} is not an error status" }
+    }
+    for r in options.rules { check_names(contract, r.operation, r.group, "request timeout")? }
+    let routes: Vec<(http.Method, str)> = []
+    let timeouts: Vec<u64> = []
+    for ep in contract.endpoints {
+        routes.push((ep.method, ep.path.clone()))
+        // The most specific rule wins: an operation's, then the longest group's.
+        let best: Option<(u64, u64)> = .None
+        for r in options.rules {
+            if !covers(r.operation, r.group, ep) { continue }
+            let rank: u64 = if r.operation.is_empty() { r.group.len() } else { std.u64.MAX }
+            let better: bool = match best {
+                .None => true,
+                .Some(b) => rank >= b.0,
+            }
+            if better { best = .Some((rank, r.timeout_ms)) }
+        }
+        timeouts.push(match best {
+            .Some(b) => b.1,
+            .None => options.default_ms,
+        })
+    }
+    TimeoutPlan { routes, timeouts, status: options.status }
+}
+
+priv fn endpoint_timeout(plan: TimeoutPlan, req: http.Request) -> u64 {
+    match route_index(plan.routes, req) {
+        .Some(i) => plan.timeouts[i],
+        .None => 0,
+    }
+}
+
+/// Fails when a rule names an operation or group `contract` doesn't have, or both or neither.
+priv fn check_names(contract: http.ApiContract, operation: str, group: str, what: str) fails { ConfigError } {
+    if operation.is_empty() == group.is_empty() {
+        fail ConfigError { message: "a $what rule names exactly one of an operation and a group" }
+    }
+    for ep in contract.endpoints {
+        if covers(operation, group, ep) { return }
+    }
+    let named: str = if operation.is_empty() { "group '$group'" } else { "operation '$operation'" }
+    fail ConfigError { message: "$what rule names $named, which ${contract.name} doesn't have" }
+}
+
+/// Whether a rule naming `operation` or `group` covers `ep`.
+priv fn covers(operation: str, group: str, ep: http.EndpointContract) -> bool {
+    if !operation.is_empty() { return operation == ep.operation }
+    let g: str = if group.len() > 1 && group.ends_with("/") { group[..group.len() - 1].clone() } else { group.clone() }
+    if g == "/" || g.is_empty() { return true }
+    ep.path == g || ep.path.starts_with("$g/")
+}
+
+/// The index of the matched route of `req` in `routes`. A `HEAD` request uses its `GET` route.
+priv fn route_index(routes: Vec<(http.Method, str)>, req: http.Request) -> Option<u64> {
+    let .Some(path) = req.route_pattern() else { return .None }
+    let method: http.Method = req.method()
+    for i in 0u64..routes.len() {
+        if routes[i].0 == method && routes[i].1 == path { return .Some(i) }
+    }
+    if method is .Head {
+        for i in 0u64..routes.len() {
+            if routes[i].0 is .Get && routes[i].1 == path { return .Some(i) }
+        }
+    }
+    .None
+}

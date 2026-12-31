@@ -1,0 +1,440 @@
+/// Verifying JWS tokens signed with public keys, as identity providers sign their access
+/// tokens: RS256/384, PS256/384 and ES256/384 through Blood's `tls`, and EdDSA through `std.crypto`. Blood's
+/// `jwt` package covers HMAC and EdDSA with one fixed key; this package adds the public-key
+/// algorithms and picks the key by `kid` from a [[JwtKeys]] source.
+///
+/// Nothing here can reach the network or the clock: [[verify]] takes the time inside its
+/// `jwt.Validation`, and sources that fetch keys live in `plasma.jwks`. Header parameters that
+/// point at keys (`jku`, `x5u`, `jwk`, `x5c`) are ignored, so a token can't choose the key that
+/// verifies it.
+namespace plasma.jose
+
+/// A JWS algorithm this package verifies (RFC 7518, RFC 8037).
+@derive(Copy, Eq, Show)
+pub enum JwsAlgorithm {
+    /// RSASSA-PKCS1-v1_5 with SHA-256.
+    RS256,
+    /// RSASSA-PKCS1-v1_5 with SHA-384.
+    RS384,
+    /// RSASSA-PSS with SHA-256, MGF1 and a 32-byte salt.
+    PS256,
+    /// RSASSA-PSS with SHA-384, MGF1 and a 48-byte salt.
+    PS384,
+    /// ECDSA on P-256 with SHA-256.
+    ES256,
+    /// ECDSA on P-384 with SHA-384.
+    ES384,
+    /// Ed25519.
+    EdDSA,
+}
+
+/// The `alg` value for `a`.
+pub fn JwsAlgorithm.as_str(a: JwsAlgorithm) -> str {
+    match a {
+        .RS256 => "RS256",
+        .RS384 => "RS384",
+        .PS256 => "PS256",
+        .PS384 => "PS384",
+        .ES256 => "ES256",
+        .ES384 => "ES384",
+        .EdDSA => "EdDSA",
+    }
+}
+
+/// The algorithm named `name`, or `.None` for one this package doesn't verify, such as `none`
+/// or `HS256`.
+priv fn jws_algorithm(name: str) -> Option<JwsAlgorithm> {
+    for a in [JwsAlgorithm.RS256, JwsAlgorithm.RS384, JwsAlgorithm.PS256, JwsAlgorithm.PS384, JwsAlgorithm.ES256, JwsAlgorithm.ES384, JwsAlgorithm.EdDSA] {
+        if a.as_str() == name { return .Some(a) }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+priv enum KeyMaterial {
+    /// Modulus and public exponent, big-endian without leading zeros.
+    Rsa(Vec<u8>, Vec<u8>),
+    /// The curve and the uncompressed point 0x04 || X || Y.
+    Ec(tls.Curve, Vec<u8>),
+    Ed25519([u8; 32]),
+}
+
+/// A public key that verifies tokens, pinned to one algorithm: a token whose `alg` differs is
+/// refused even when the key could check its signature.
+@derive(Eq, Show)
+pub struct JwtKey {
+    /// The `kid` tokens name it by.
+    pub kid: Option<str>,
+    pub algorithm: JwsAlgorithm,
+    priv material: KeyMaterial,
+}
+
+/// Whether `k` may have signed a token naming `kid`: it has that `kid` or none, or the token
+/// names none.
+pub fn JwtKey.matches(k: JwtKey, kid: Option<str>) -> bool {
+    kid.is_none() || k.kid.is_none() || k.kid == kid
+}
+
+/// Why a key set couldn't be read.
+@derive(Eq, Show)
+pub struct KeyError {
+    pub message: str,
+}
+
+/// The signing keys in a JWK Set (RFC 7517), such as an identity provider's `jwks_uri`
+/// document. Keys for another `use` or without `verify` in `key_ops`, symmetric keys, and key
+/// types, curves or algorithms this package doesn't verify are skipped, as are RSA keys under
+/// 2048 bits. A key without `alg` is pinned to RS256 (RSA), ES256 (P-256), ES384 (P-384) or
+/// EdDSA (Ed25519); to accept RS384, PS256 or PS384, an RSA key must name it in `alg`.
+pub fn jwk_set(text: str) -> Vec<JwtKey> fails { KeyError } {
+    let read: Result<Vec<JwtKey>, std.json.Bad> = try read_jwk_set(text)
+    match read {
+        .Ok(keys) => keys,
+        .Err(_) => fail KeyError { message: "the key set isn't a JSON object with a `keys` array" },
+    }
+}
+
+priv fn read_jwk_set(text: str) -> Vec<JwtKey> fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let items: std.json.Cursor = root.field("keys")?
+    let out: Vec<JwtKey> = []
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        if item.kind()? is .Object {
+            if read_jwk(item)? is .Some(k) { out.push(k) }
+        }
+    }
+    out
+}
+
+/// The key `k` describes, or `.None` when it isn't a signing key this package verifies.
+priv fn read_jwk(k: std.json.Cursor) -> Option<JwtKey> fails { std.json.Bad } {
+    if k.opt_str("use")? is .Some(u) {
+        if u != "sig" { return .None }
+    }
+    if k.opt_field("key_ops")? is .Some(ops) {
+        let verifies: bool = false
+        let list: std.json.Cursor = ops
+        loop {
+            let .Some(op) = list.next_elem()? else { break }
+            if op.kind()? is .Str && op.as_str()? == "verify" { verifies = true }
+        }
+        if !verifies { return .None }
+    }
+    let .Some(kty) = k.opt_str("kty")? else { return .None }
+    let named: Option<str> = k.opt_str("alg")?
+    let kid: Option<str> = k.opt_str("kid")?
+    if kty == "RSA" {
+        let alg: JwsAlgorithm = match named {
+            .None => .RS256,
+            .Some(a) => match jws_algorithm(a) {
+                .Some(.RS256) => .RS256,
+                .Some(.RS384) => .RS384,
+                .Some(.PS256) => .PS256,
+                .Some(.PS384) => .PS384,
+                _ => return .None,
+            },
+        }
+        let .Some(n) = b64_member(k, "n")? else { return .None }
+        let .Some(e) = b64_member(k, "e")? else { return .None }
+        let n2: Vec<u8> = without_leading_zeros(n)
+        let e2: Vec<u8> = without_leading_zeros(e)
+        if !tls.rsa_key_ok(n2, e2) { return .None }
+        return .Some(JwtKey { kid, algorithm: alg, material: .Rsa(n2, e2) })
+    }
+    if kty == "EC" {
+        let crv: Option<str> = k.opt_str("crv")?
+        let (curve, alg): (tls.Curve, JwsAlgorithm) = if crv == .Some("P-256") {
+            (tls.Curve.P256, JwsAlgorithm.ES256)
+        } else if crv == .Some("P-384") {
+            (tls.Curve.P384, JwsAlgorithm.ES384)
+        } else {
+            return .None
+        }
+        if named is .Some(a) {
+            if a != alg.as_str() { return .None }
+        }
+        let .Some(x) = b64_member(k, "x")? else { return .None }
+        let .Some(y) = b64_member(k, "y")? else { return .None }
+        if x.len() != curve.len() || y.len() != curve.len() { return .None }
+        let point: Vec<u8> = [0x04]
+        for b in x { point.push(b) }
+        for b in y { point.push(b) }
+        if !tls.ec_point_valid(curve, point) { return .None }
+        return .Some(JwtKey { kid, algorithm: alg, material: .Ec(curve, point) })
+    }
+    if kty == "OKP" {
+        if k.opt_str("crv")? != .Some("Ed25519") { return .None }
+        if named is .Some(a) {
+            if a != "EdDSA" && a != "Ed25519" { return .None }
+        }
+        let .Some(x) = b64_member(k, "x")? else { return .None }
+        if x.len() != 32 { return .None }
+        let pk: [u8; 32] = [0; 32]
+        for i in 0u64..32 { pk[i] = x[i] }
+        return .Some(JwtKey { kid, algorithm: .EdDSA, material: .Ed25519(pk) })
+    }
+    .None
+}
+
+/// Member `name` of `k` decoded from base64url, or `.None` when it's missing or not base64url.
+priv fn b64_member(k: std.json.Cursor, name: str) -> Option<Vec<u8>> fails { std.json.Bad } {
+    let .Some(text) = k.opt_str(name)? else { return .None }
+    (try std.enc.base64_decode_vec_with(std.bytes.of_str(text), .UrlNoPad, .Strict)).ok()
+}
+
+priv fn without_leading_zeros(b: Vec<u8>) -> Vec<u8> {
+    let start: u64 = 0
+    while start + 1 < b.len() && b[start] == 0 { start += 1 }
+    b.view_of()[start..].to_vec()
+}
+
+// ── Key sources ─────────────────────────────────────────────────────────────────────────────
+
+/// Where verification gets its keys: [[JwtKeys.Static]] here, or a source in `plasma.jwks`
+/// that fetches an identity provider's keys.
+pub shareable service JwtKeys {
+    /// The keys that may have signed a token naming `kid` ([[JwtKey.matches]]). A source that
+    /// fetches keys fetches again when it knows no key named `kid`, no more often than its
+    /// options allow.
+    fn find(kid: Option<str>) -> Vec<JwtKey>
+}
+
+/// A fixed set of keys, such as `plasma.jose.jwk_set(text)?` for a key set read at startup.
+pub layer JwtKeys.Static(keys: Vec<JwtKey>): JwtKeys {
+    fn find(kid: Option<str>) -> Vec<JwtKey> {
+        let out: Vec<JwtKey> = []
+        for k in keys {
+            if k.matches(kid) { out.push(k.clone()) }
+        }
+        out
+    }
+}
+
+// ── Verification ────────────────────────────────────────────────────────────────────────────
+
+/// A token's protected header, before its signature is checked. Use it to pick keys, never to
+/// trust anything else.
+@derive(Eq, Show)
+pub struct Header {
+    pub alg: str = ""
+    pub typ: Option<str> = .None
+    pub kid: Option<str> = .None
+}
+
+/// Why a token was refused. For logs only: never send it to the client.
+@derive(Eq, Show)
+pub struct Refused {
+    pub reason: str,
+}
+
+/// What [[verify]] proved about a token.
+@derive(Eq, Show)
+pub struct Verified {
+    pub algorithm: JwsAlgorithm,
+    pub kid: Option<str>,
+    pub typ: Option<str>,
+    pub claims: jwt.Claims,
+    /// The payload, a JSON object.
+    pub payload_json: str,
+}
+
+/// The protected header of `token`. Refused when the token isn't three base64url segments, the
+/// header isn't a JSON object with a string `alg`, repeats a member, or has `crit` or another
+/// parameter that changes how a token is processed (`b64`, `zip`, `enc`), none of which this
+/// package implements.
+pub fn peek_header(token: str, limits: jwt.Limits = jwt.Limits {}) -> Header fails { Refused } {
+    let read: Result<Header, std.json.Bad> = try read_header(token, limits)
+    match read {
+        .Ok(h) => h,
+        .Err(e) => fail Refused { reason: "the token's header is unacceptable: ${e.expected}" },
+    }
+}
+
+priv fn read_header(token: str, limits: jwt.Limits) -> Header fails { std.json.Bad } {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() { fail bad("compact JWS") }
+    // Bounded before decoding, as jwt does: the header is read before the signature is checked.
+    if parts[0].len() > encoded_len(limits.max_header_bytes) { fail too_large(limits.max_header_bytes, "header bytes") }
+    let raw: Vec<u8> = (try std.enc.base64_decode_vec_with(std.bytes.of_str(parts[0]), .UrlNoPad, .Strict)).ok() ?? fail bad("base64url")
+    if raw.len() > limits.max_header_bytes { fail too_large(limits.max_header_bytes, "header bytes") }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    if !(root.kind()? is .Object) { fail bad("a JSON object") }
+    let h: Header = Header {}
+    let seen: Vec<str> = []
+    loop {
+        let .Some(f) = root.next_field()? else { break }
+        if seen.len() >= limits.max_header_fields { fail too_large(limits.max_header_fields, "header fields") }
+        let name: str = f.key_str()?
+        if seen.contains(name) { fail bad("unique members") }
+        seen.push(name.clone())
+        if name == "alg" {
+            h.alg = f.value.as_str()?
+        } else if name == "typ" {
+            h.typ = .Some(f.value.as_str()?)
+        } else if name == "kid" {
+            h.kid = .Some(f.value.as_str()?)
+        } else if name == "crit" || name == "b64" || name == "zip" || name == "enc" {
+            fail bad("no $name")
+        }
+    }
+    if h.alg.is_empty() { fail bad("alg") }
+    h
+}
+
+/// What [[jwt.Limits]] refuses: more than `max` of `what`, as jwt's `TokenTooLarge`.
+priv fn too_large(max: u64, what: str) -> std.json.Bad { bad("at most $max $what (TokenTooLarge)") }
+
+/// The longest unpadded base64url text that can decode to at most `max` bytes.
+priv fn encoded_len(max: u64) -> u64 { (max / 3) * 4 + [0u64, 2, 3][max % 3] }
+
+priv fn bad(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: expected.clone(), found: .Other }
+}
+
+/// Verifies `token`'s signature with the first of `keys` that matches its `kid` and is pinned
+/// to its `alg`, then checks its claims and `typ` against `policy` with `jwt.validate_claims`.
+/// `policy.allowed_algorithms` isn't read: each key pins its own algorithm. The payload is
+/// decoded only after the signature verifies.
+pub fn verify(token: str, keys: Vec<JwtKey>, policy: jwt.Validation) -> Verified fails { Refused } {
+    if token.len() > policy.limits.max_token_bytes { fail refused("the token is too large") }
+    let header: Header = peek_header(token, policy.limits)?
+    let .Some(alg) = jws_algorithm(header.alg) else { fail refused("the token's alg is not accepted") }
+    if policy.required_typ is .Some(want) {
+        let .Some(typ) = header.typ else { fail refused("the token has no typ") }
+        if !media_type_eq(typ, want) { fail refused("the token's typ is not accepted") }
+    }
+    let parts: Vec<str> = token.split(".")
+    let signed: view str = token[0..parts[0].len() + 1 + parts[1].len()]
+    let .Some(sig) = (try std.enc.base64_decode_vec_with(std.bytes.of_str(parts[2]), .UrlNoPad, .Strict)).ok() else { fail refused("the signature isn't base64url") }
+    let verified: bool = false
+    for k in keys {
+        if !verified && k.algorithm == alg && k.matches(header.kid) {
+            verified = signature_ok(k.material, alg, std.bytes.of_str(signed), sig)
+        }
+    }
+    if !verified { fail refused("no key for the token's kid and alg verifies its signature") }
+    if parts[1].len() > encoded_len(policy.limits.max_payload_bytes) { fail refused("the payload is too large") }
+    let .Some(raw) = (try std.enc.base64_decode_vec_with(std.bytes.of_str(parts[1]), .UrlNoPad, .Strict)).ok() else { fail refused("the payload isn't base64url") }
+    if raw.len() > policy.limits.max_payload_bytes { fail refused("the payload is too large") }
+    let .Some(payload) = (try std.text.from_utf8(raw)).ok() else { fail refused("the payload isn't UTF-8") }
+    let read: Result<jwt.Claims, std.json.Bad> = try registered_claims(payload, policy.limits)
+    let claims: jwt.Claims = match read {
+        .Ok(c) => c,
+        .Err(e) => fail refused("the payload isn't a JSON object with well-typed registered claims: ${e.expected}"),
+    }
+    let checked: Result<(), jwt.Error> = try jwt.validate_claims(claims, policy)
+    if checked is .Err(e) { fail refused("the token's claims failed validation: ${std.text.show(e)}") }
+    Verified { algorithm: alg, kid: header.kid, typ: header.typ, claims, payload_json: payload }
+}
+
+priv fn refused(reason: str) -> Refused { Refused { reason: reason.clone() } }
+
+/// Whether `sig` is `alg`'s signature of `input` under `material`.
+priv fn signature_ok(material: KeyMaterial, alg: JwsAlgorithm, input: [u8], sig: [u8]) -> bool {
+    let h: tls.HashAlg = if alg is .RS384 || alg is .PS384 || alg is .ES384 { tls.HashAlg.Sha384 } else { tls.HashAlg.Sha256 }
+    let digest: [u8; 64] = [0; 64]
+    tls.hash_into(h, input, mut digest[0..h.len()])
+    match material {
+        .Rsa(n, e) => {
+            if alg is .PS256 || alg is .PS384 {
+                (try tls.rsa_pss_verify(n, e, h, digest[0..h.len()], sig)).is_ok()
+            } else {
+                (try tls.rsa_pkcs1_verify(n, e, h, digest[0..h.len()], sig)).is_ok()
+            }
+        },
+        .Ec(curve, point) => {
+            // JWS carries r || s (RFC 7518 section 3.4); `tls` reads the DER form.
+            if sig.len() != 2 * curve.len() { return false }
+            (try tls.ecdsa_verify(curve, point, digest[0..h.len()], ecdsa_der(sig, curve.len()))).is_ok()
+        },
+        .Ed25519(pk) => std.crypto.ed25519_verify_bytes(pk, input, sig) is .Valid,
+    }
+}
+
+/// The DER `Ecdsa-Sig-Value` for the r || s signature `raw`, each `half` bytes.
+priv fn ecdsa_der(raw: [u8], half: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for i in 0u64..2 {
+        let start: u64 = i * half
+        let at: u64 = start
+        while at < start + half - 1 && raw[at] == 0 { at += 1 }
+        let pad: bool = raw[at] >= 0x80
+        body.push(0x02)
+        body.push((start + half - at + if pad { 1 } else { 0 }).to_u8())
+        if pad { body.push(0x00) }
+        for j in at..start + half { body.push(raw[j]) }
+    }
+    let out: Vec<u8> = [0x30, body.len().to_u8()]
+    for b in body { out.push(b) }
+    out
+}
+
+/// Whether media types `actual` and `want` are the same, ignoring ASCII case and an
+/// `application/` prefix (RFC 7515 section 4.1.9), as `jwt.Validation.required_typ` does.
+priv fn media_type_eq(actual: str, want: str) -> bool {
+    short_media_type(actual) == short_media_type(want)
+}
+
+priv fn short_media_type(t: str) -> str {
+    let lower: str = std.text.ascii_lower_str(t)
+    if lower.starts_with("application/") {
+        let rest: str = lower[12..].clone()
+        if !rest.is_empty() && !rest.contains("/") { return rest }
+    }
+    lower
+}
+
+/// The registered claims (RFC 7519 section 4.1) of `payload`. Fails when the payload isn't a
+/// JSON object, repeats a member, has a registered claim of the wrong type, or passes
+/// `limits.max_payload_fields` or `limits.max_audience_entries`.
+priv fn registered_claims(payload: str, limits: jwt.Limits) -> jwt.Claims fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(payload))
+    if !(root.kind()? is .Object) { fail bad("a JSON object") }
+    let c: jwt.Claims = jwt.Claims.empty()
+    let seen: Vec<str> = []
+    loop {
+        let .Some(f) = root.next_field()? else { break }
+        if seen.len() >= limits.max_payload_fields { fail too_large(limits.max_payload_fields, "payload fields") }
+        let name: str = f.key_str()?
+        if seen.contains(name) { fail bad("unique members") }
+        seen.push(name.clone())
+        if name == "iss" {
+            c.iss = .Some(f.value.as_str()?)
+        } else if name == "sub" {
+            c.sub = .Some(f.value.as_str()?)
+        } else if name == "jti" {
+            c.jti = .Some(f.value.as_str()?)
+        } else if name == "aud" {
+            if f.value.kind()? is .Str {
+                c.aud = .Some(.Single(f.value.as_str()?))
+            } else {
+                let all: Vec<str> = []
+                let items: std.json.Cursor = f.value
+                loop {
+                    let .Some(item) = items.next_elem()? else { break }
+                    if all.len() >= limits.max_audience_entries { fail too_large(limits.max_audience_entries, "audience entries") }
+                    all.push(item.as_str()?)
+                }
+                c.aud = .Some(.Many(all))
+            }
+        } else if name == "exp" {
+            c.exp = .Some(numeric_date(f.value)?)
+        } else if name == "nbf" {
+            c.nbf = .Some(numeric_date(f.value)?)
+        } else if name == "iat" {
+            c.iat = .Some(numeric_date(f.value)?)
+        }
+    }
+    c
+}
+
+/// A NumericDate: whole seconds, rounding a fractional time down.
+priv fn numeric_date(v: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    if !(v.kind()? is .Number) { fail bad("a NumericDate") }
+    let whole: Result<i64, std.json.Bad> = try v.as_i64()
+    if whole is .Ok(n) { return n }
+    let f: f64 = v.as_f64()?
+    if !(f > -9.0e18 && f < 9.0e18) { fail bad("a NumericDate") }
+    f.floor().to_i64()
+}

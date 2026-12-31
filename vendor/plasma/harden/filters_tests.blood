@@ -1,0 +1,92 @@
+namespace plasma.harden
+
+@derive(http.Api)
+@http.Api(prefix: "/v1")
+pub service FilterTest {
+    @http.get(path: "/admin/users", public: true)
+    fn users() -> str
+
+    @http.post(path: "/admin/users", public: true)
+    fn add_user(name: str) -> str
+
+    @http.get(path: "/open", public: true)
+    fn open() -> str
+}
+
+/// What ran, in order, which tests read back.
+priv service Trail {
+    fn note(what: str)
+    fn take() -> Vec<str>
+}
+
+priv layer Trail.Memory: Trail {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn note(what: str) { std.sync.Mutex.with<Vec<str>, ()>(seen, |mut v: Vec<str>| { v.push(what.clone()) }) }
+    fn take() -> Vec<str> { std.sync.Mutex.with<Vec<str>, Vec<str>>(seen, |mut v: Vec<str>| -> Vec<str> { std.mem.take(mut v) }) }
+}
+
+priv layer FilterTestLive: FilterTest needs { Trail } {
+    fn users() -> str {
+        Trail.note("handler")
+        "users"
+    }
+    fn add_user(name: str) -> str {
+        Trail.note("handler")
+        "added $name"
+    }
+    fn open() -> str {
+        Trail.note("handler")
+        "open"
+    }
+}
+
+/// `audit` and `tag` only watch; `no-bob` answers `422` for a body naming bob.
+priv layer TestFilters: EndpointFilters needs { Trail } {
+    fn names() -> Vec<str> { ["audit", "tag", "no-bob"] }
+    fn before(name: str, _meta: http.RequestMeta, req: http.Request) -> Option<http.Response> {
+        Trail.note("before $name")
+        if name == "no-bob" && std.text.from_utf8_lossy(req.body_bytes()).contains("bob") {
+            return .Some(http.Response.status_problem(422))
+        }
+        .None
+    }
+    fn after(name: str, _meta: http.RequestMeta, _req: http.Request, mut res: http.Response) {
+        Trail.note("after $name ${res.status}")
+        if name == "tag" { res = res.clone().with_header("X-Filtered", "yes") }
+    }
+}
+
+priv fn rules() -> Vec<FilterRule> {
+    [filter("add_user", "no-bob"), filter_group("/v1/admin", "tag"), filter_group("/v1", "audit")]
+}
+
+test "group filters wrap endpoint filters, after runs in reverse, and a filter can answer instead" {
+    provide { Trail.Memory, TestFilters, FilterTestLive, FilterTest.Http.App, http.Exchange.FromApp, Filters(FilterTest.Http.contract(), rules()) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let listed: http.TestRes = srv.call(http.TestReq.get("/v1/admin/users"))
+        assert listed.status == 200 && listed.header("X-Filtered") == .Some("yes")
+        assert Trail.take() == ["before audit", "before tag", "handler", "after tag 200", "after audit 200"]
+        let added: http.TestRes = srv.post_json("/v1/admin/users", "ada")
+        assert added.body_text()? == "added ada"
+        assert Trail.take() == ["before audit", "before tag", "before no-bob", "handler", "after no-bob 200", "after tag 200", "after audit 200"]
+        // The filter reads the body and answers: the handler never runs.
+        let refused: http.TestRes = srv.post_json("/v1/admin/users", "bob")
+        assert refused.status == 422 && refused.header("X-Filtered") == .Some("yes")
+        assert Trail.take() == ["before audit", "before tag", "before no-bob", "after no-bob 422", "after tag 422", "after audit 422"]
+        assert srv.call(http.TestReq.get("/v1/open")).header("X-Filtered") is .None
+        assert Trail.take() == ["before audit", "handler", "after audit 200"]
+        // No endpoint, no filters.
+        assert srv.call(http.TestReq.get("/v1/nowhere")).status == 404
+        assert Trail.take() == []
+    }
+}
+
+test "a rule naming a filter, operation or group that doesn't exist refuses to start" {
+    let bad: Vec<Vec<FilterRule>> = [[filter("users", "missing")], [filter("nope", "audit")], [filter_group("/v2", "audit")]]
+    for r in bad {
+        let started: Result<str, ConfigError> = try {
+            provide { Trail.Memory, TestFilters, FilterTestLive, FilterTest.Http.App, http.Exchange.FromApp, Filters(FilterTest.Http.contract(), r) } { "started" }
+        }
+        assert started.is_err()
+    }
+}

@@ -1,0 +1,186 @@
+namespace plasma.jose
+
+/// The claim checks an API would use, at Unix time `now`.
+priv fn policy(now: i64) -> jwt.Validation {
+    let v: jwt.Validation = jwt.Validation.with_algorithms(jwt.AlgorithmSet.empty(), now)
+    v.require_sub = true
+    v.issuer = .Some(FIX_ISSUER)
+    v.audience = .Some(FIX_AUDIENCE)
+    v.required_typ = .Some("at+jwt")
+    v
+}
+
+/// Why `token` was refused with `keys` at time 1000, or `""` when it verified.
+priv fn refusal(token: str, keys: Vec<JwtKey>) -> str {
+    let r: Result<Verified, Refused> = try verify(token, keys, policy(1000))
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.reason,
+    }
+}
+
+test "a JWK Set keeps signing keys and pins each to one algorithm" {
+    let keys: Vec<JwtKey> = jwk_set(JWKS_V1)?
+    // The encryption key (`use: enc`) and the symmetric `oct` key are skipped.
+    assert [k.kid.clone() ?? "" for k in keys] == ["rsa-1", "rsa-pss", "ec-1", "ed-1", "rsa-384", "rsa-pss384", "ec-384"]
+    // The P-384 key has no `alg`, so its curve pins it to ES384.
+    assert [k.algorithm for k in keys] == [JwsAlgorithm.RS256, JwsAlgorithm.PS256, JwsAlgorithm.ES256, JwsAlgorithm.EdDSA, JwsAlgorithm.RS384, JwsAlgorithm.PS384, JwsAlgorithm.ES384]
+    // An RSA key without `alg`, as Entra ID publishes them, is pinned to RS256.
+    let v2: Vec<JwtKey> = jwk_set(JWKS_V2)?
+    assert v2[7].kid == .Some("rsa-2") && v2[7].algorithm == .RS256
+    // Unsupported curves, short RSA moduli and garbage are skipped rather than failing the set.
+    let odd: Vec<JwtKey> = jwk_set(r#"{"keys":[{"kty":"EC","crv":"P-384","x":"AA","y":"AA"},{"kty":"RSA","n":"AQAB","e":"AQAB"},{"kty":"OKP","crv":"Ed25519","x":"not base64!"},"x"]}"#)?
+    assert odd.is_empty()
+    let bad: Result<Vec<JwtKey>, KeyError> = try jwk_set(r#"{"no":"keys"}"#)
+    assert bad.is_err()
+}
+
+test "tokens signed by PyJWT with every supported algorithm verify" {
+    let keys: Vec<JwtKey> = jwk_set(JWKS_V1)?
+    for (token, alg, kid) in [
+        (RS256_TOKEN, JwsAlgorithm.RS256, "rsa-1"),
+        (PS256_TOKEN, JwsAlgorithm.PS256, "rsa-pss"),
+        (ES256_TOKEN, JwsAlgorithm.ES256, "ec-1"),
+        (ES256_HIGH_R_TOKEN, JwsAlgorithm.ES256, "ec-1"),
+        (ES256_ZERO_LEAD_TOKEN, JwsAlgorithm.ES256, "ec-1"),
+        (EDDSA_TOKEN, JwsAlgorithm.EdDSA, "ed-1"),
+        (RS384_TOKEN, JwsAlgorithm.RS384, "rsa-384"),
+        (PS384_TOKEN, JwsAlgorithm.PS384, "rsa-pss384"),
+        (ES384_TOKEN, JwsAlgorithm.ES384, "ec-384"),
+        (ES384_HIGH_R_TOKEN, JwsAlgorithm.ES384, "ec-384"),
+        (ES384_ZERO_LEAD_TOKEN, JwsAlgorithm.ES384, "ec-384"),
+        (MEDIA_TYPE_TOKEN, JwsAlgorithm.RS256, "rsa-1"),
+    ] {
+        let v: Verified = verify(token, keys, policy(1000))?
+        assert v.algorithm == alg && v.kid == .Some(kid.clone())
+        assert v.claims.sub == .Some("ada") && v.claims.iss == .Some(FIX_ISSUER) && v.claims.exp == .Some(4102444800)
+        assert v.payload_json.contains(r#""tenant_id":42"#)
+    }
+    // Without a kid, every key pinned to the token's alg is tried.
+    assert verify(NO_KID_TOKEN, keys, policy(1000))?.algorithm == .ES256
+}
+
+test "forged, tampered, re-encoded and algorithm-confused tokens are refused" {
+    let keys: Vec<JwtKey> = jwk_set(JWKS_V1)?
+    let failing: str = "no key for the token's kid and alg verifies its signature"
+    // Signed by another key under a known kid.
+    assert refusal(FORGED_TOKEN, keys) == failing
+    // A valid signature over a payload swapped for another subject's.
+    assert refusal(TAMPERED_TOKEN, keys) == failing
+    // A valid ES256 signature in DER form: JWS requires r || s.
+    assert refusal(ES256_DER_TOKEN, keys) == failing
+    // A PSS signature under the RS256 key's kid, and a PKCS #1 one under the PS256 key's kid.
+    assert refusal(CONFUSED_ALG_TOKEN, keys) == failing
+    assert refusal(CONFUSED_ALG_TOKEN_2, keys) == failing
+    // SHA-384 under the RS256 key's kid, and a P-256 signature under the P-384 key's kid.
+    assert refusal(CONFUSED_HASH_TOKEN, keys) == failing
+    assert refusal(CONFUSED_CURVE_TOKEN, keys) == failing
+    // A token whose kid names a key the source doesn't have.
+    assert refusal(ROTATED_TOKEN, keys) == failing
+    assert refusal(RS256_TOKEN, []) == failing
+    // Only the key whose kid matches is tried, even if another key would verify.
+    let ec_only: Vec<JwtKey> = [k.clone() for k in keys if k.kid == .Some("ec-1")]
+    assert refusal(RS256_TOKEN, ec_only) == failing
+}
+
+test "header, typ and claim checks refuse tokens with good signatures" {
+    let keys: Vec<JwtKey> = jwk_set(JWKS_V1)?
+    // An ID token from the same issuer and key: `typ: JWT`, not `at+jwt`.
+    assert refusal(ID_TOKEN, keys) == "the token's typ is not accepted"
+    // Without the typ requirement it verifies.
+    let lax: jwt.Validation = policy(1000)
+    lax.required_typ = .None
+    assert (try verify(ID_TOKEN, keys, lax)).is_ok()
+    assert refusal(CRIT_TOKEN, keys).starts_with("the token's header is unacceptable")
+    assert refusal(NO_SUB_TOKEN, keys).contains("MissingClaim")
+    assert refusal(WRONG_AUD_TOKEN, keys).contains("InvalidAudience")
+    assert (try verify(EXPIRED_TOKEN, keys, policy(50))).is_ok()
+    let late: Result<Verified, Refused> = try verify(EXPIRED_TOKEN, keys, policy(1000))
+    assert (late.err() ?? Refused { reason: "" }).reason.contains("Expired")
+    // `none`, HMAC and malformed tokens.
+    let payload: str = RS256_TOKEN.split(".")[1].clone()
+    assert refusal("eyJhbGciOiJub25lIn0.$payload.", keys).starts_with("the token's header is unacceptable")
+    assert refusal("eyJhbGciOiJub25lIn0.$payload.AAAA", keys) == "the token's alg is not accepted"
+    assert refusal("eyJhbGciOiJIUzI1NiJ9.$payload.AAAA", keys) == "the token's alg is not accepted"
+    assert refusal("a.b", keys).starts_with("the token's header is unacceptable")
+}
+
+test "a header naming a member twice is refused" {
+    // {"alg":"RS256","kid":"rsa-1","kid":"ec-1"}
+    let r: Result<Header, Refused> = try peek_header("eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYS0xIiwia2lkIjoiZWMtMSJ9.e30.AAAA")
+    assert r.is_err()
+    assert peek_header(RS256_TOKEN)? == Header { alg: "RS256", typ: .Some("at+jwt"), kid: .Some("rsa-1") }
+}
+
+test "the static key source returns the keys a kid may name" {
+    let keys: Vec<JwtKey> = jwk_set(JWKS_V1)?
+    let unnamed: Vec<JwtKey> = jwk_set(r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#)?
+    provide { JwtKeys.Static(keys) } {
+        assert [k.kid.clone() ?? "" for k in JwtKeys.find(.Some("ec-1"))] == ["ec-1"]
+        assert JwtKeys.find(.Some("nope")).is_empty()
+        assert JwtKeys.find(.None).len() == 7
+    }
+    // A key without a kid may have signed any token.
+    provide { JwtKeys.Static(unnamed) } {
+        assert JwtKeys.find(.Some("whatever")).len() == 1
+    }
+}
+
+/// [[policy]] with small limits the tokens in limit_fixtures_tests.blood sit exactly at, or one
+/// past, as gen_jose_limit_fixtures.py makes them.
+priv fn limit_policy() -> jwt.Validation {
+    let v: jwt.Validation = policy(1000)
+    v.limits = jwt.Limits { max_header_bytes: 160, max_header_fields: 4, max_payload_bytes: 512, max_payload_fields: 8, max_audience_entries: 3 }
+    v
+}
+
+/// Why `token` was refused under [[limit_policy]], or `""` when it verified.
+priv fn limit_refusal(token: str) -> str {
+    let keys: Vec<JwtKey> = jwk_set(LIMIT_JWKS) ?? []
+    let r: Result<Verified, Refused> = try verify(token, keys, limit_policy())
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.reason,
+    }
+}
+
+test "a payload with max_payload_fields fields verifies and one more is refused" {
+    for (at, over) in [(RS256_FIELDS_AT, RS256_FIELDS_OVER), (ES256_FIELDS_AT, ES256_FIELDS_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 8 payload fields")
+    }
+}
+
+test "an aud with max_audience_entries entries verifies and one more is refused" {
+    for (at, over) in [(RS256_AUD_AT, RS256_AUD_OVER), (ES256_AUD_AT, ES256_AUD_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 3 audience entries")
+    }
+}
+
+test "a payload of max_payload_bytes verifies and one byte more is refused" {
+    for (at, over) in [(RS256_PAYLOAD_AT, RS256_PAYLOAD_OVER), (ES256_PAYLOAD_AT, ES256_PAYLOAD_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over) == "the payload is too large"
+    }
+}
+
+test "a header of max_header_bytes verifies and one byte more is refused before the signature" {
+    for (at, over) in [(RS256_HEADER_AT, RS256_HEADER_OVER), (ES256_HEADER_AT, ES256_HEADER_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 160 header bytes")
+    }
+}
+
+test "a header with max_header_fields fields verifies and one more is refused" {
+    for (at, over) in [(RS256_HEADER_FIELDS_AT, RS256_HEADER_FIELDS_OVER), (ES256_HEADER_FIELDS_AT, ES256_HEADER_FIELDS_OVER)] {
+        assert limit_refusal(at) == ""
+        assert limit_refusal(over).contains("at most 4 header fields")
+    }
+}
+
+test "a claim named twice through an escape is still refused" {
+    // {"sub":"ada","s\u0075b":"eve"}: unescaped, both keys are "sub".
+    let r: Result<jwt.Claims, std.json.Bad> = try registered_claims(r#"{"sub":"ada","s\u0075b":"eve"}"#, jwt.Limits {})
+    assert (r.err() ?? bad("")).expected == "unique members"
+}

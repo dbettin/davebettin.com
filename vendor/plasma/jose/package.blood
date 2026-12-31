@@ -1,0 +1,13 @@
+/// `plasma.jose`: verifies JWS tokens signed with RS256, RS384, PS256, PS384, ES256, ES384 or EdDSA, reads JWK Sets,
+/// and defines the key sources verification draws on. It has no network or clock access: `.Fs`
+/// is there only because Blood's `tls` package, whose RSA and ECDSA code it uses, declares it
+/// for reading trust stores.
+Package {
+    name: "plasma.jose"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

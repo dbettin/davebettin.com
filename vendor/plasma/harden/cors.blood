@@ -1,0 +1,210 @@
+/// Named CORS policies per endpoint, .NET's `AddCors(o => o.AddPolicy(...))` with
+/// `RequireCors(name)` and `DisableCors()`, and `WithExposedHeaders`. Rules attach policies by
+/// operation or route group, as rate-limit rules do.
+namespace plasma.harden
+
+/// A named CORS policy: what [[Cors]] takes, plus the response headers browser scripts may
+/// read. Without `Access-Control-Expose-Headers`, scripts see only the CORS-safelisted
+/// headers, so they can't read `Retry-After` on a `429`, `Location` on a `201` or `ETag`.
+pub struct CorsPolicy {
+    pub name: str,
+    pub config: http.CorsConfig,
+    /// .NET's `WithExposedHeaders`, such as `["Retry-After", "Location", "ETag"]`.
+    pub expose_headers: Vec<str> = [],
+}
+
+/// Attaches a policy to endpoints, or turns CORS off for one.
+@derive(Eq, Show)
+pub struct CorsRule {
+    /// The `@derive(http.Api)` operation this rule covers, or `""`.
+    pub operation: str = "",
+    /// The route group this rule covers, or `""`.
+    pub group: str = "",
+    /// The policy, or `""` with `disabled`.
+    pub policy: str = "",
+    pub disabled: bool = false,
+}
+
+/// `.RequireCors(policy)` on the endpoint for `operation`.
+pub fn cors(operation: str, policy: str) -> CorsRule {
+    CorsRule { operation: operation.clone(), policy: policy.clone() }
+}
+
+/// `MapGroup(group).RequireCors(policy)`: every endpoint under the path `group`.
+pub fn cors_group(group: str, policy: str) -> CorsRule {
+    CorsRule { group: group.clone(), policy: policy.clone() }
+}
+
+/// `.DisableCors()` on the endpoint for `operation`: browsers on other origins can't call it,
+/// whatever the default.
+pub fn no_cors(operation: str) -> CorsRule {
+    CorsRule { operation: operation.clone(), disabled: true }
+}
+
+/// The policies, the rules that attach them, and the default.
+pub struct CorsOptions {
+    pub policies: Vec<CorsPolicy> = [],
+    pub rules: Vec<CorsRule> = [],
+    /// The policy for endpoints no rule covers and for paths with no endpoint (.NET's
+    /// `AddDefaultPolicy`), or `""` for none.
+    pub default: str = "",
+}
+
+/// [[Cors]] with a policy per endpoint: answers preflights with the policy of the endpoint the
+/// browser asks about (by path and `Access-Control-Request-Method`), and adds that endpoint's
+/// CORS headers, exposed headers included, to every answer, refusals from
+/// `plasma.authz.Authorize` and the rate limits included. An operation's rule beats a group's,
+/// and a longer group beats a shorter one. Provide it where [[Cors]] goes: after `Authorize`
+/// and the rate limits. Refuses to start on a rule naming an operation, group or policy that
+/// doesn't exist, or two policies with one name.
+pub layer CorsPolicies(contract: http.ApiContract, options: CorsOptions): http.Exchange needs { http.Exchange } fails { ConfigError } {
+    let plan: CorsPlan = cors_plan(contract, options)?
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.method() is .Options && req.header("Origin") is .Some(_) && req.header("Access-Control-Request-Method") is .Some(_) {
+            // A preflight for an endpoint without CORS gets no CORS headers, so the browser
+            // refuses the real request.
+            let ans: http.Response = http.Response.no_content()
+            if preflight_policy(plan, req) is .Some(p) {
+                if req.cors_preflight(plan.policies[p].config) is .Some(res) { ans = res }
+            }
+            return http.ExchangeHeadVerdict.Reply(ans)
+        }
+        match http.Exchange.check_head(meta, req) {
+            .Reply(res) => http.ExchangeHeadVerdict.Reply(with_cors(plan, meta, req, move res)),
+            other => other,
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => http.Outcome.Reply(with_cors(plan, meta, req, move res)),
+            other => other,
+        }
+    }
+    ..
+}
+
+/// Each endpoint's policy, worked out once at startup.
+priv struct CorsPlan {
+    policies: Vec<CorsPolicy>,
+    default: Option<u64>,
+    routes: Vec<(http.Method, str)>,
+    /// Per route: its policy, by index, or `.None` when CORS is off for it.
+    route_policies: Vec<Option<u64>>,
+}
+
+priv fn cors_policy_index(policies: Vec<CorsPolicy>, name: str) -> Option<u64> {
+    for i in 0u64..policies.len() {
+        if policies[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_cors_policy(policies: Vec<CorsPolicy>, name: str) -> u64 fails { ConfigError } {
+    cors_policy_index(policies, name) ?? fail ConfigError { message: "no CORS policy is named '$name'" }
+}
+
+priv fn cors_plan(contract: http.ApiContract, options: CorsOptions) -> CorsPlan fails { ConfigError } {
+    let policies: Vec<CorsPolicy> = []
+    for p in options.policies {
+        if cors_policy_index(policies, p.name) is .Some(_) { fail ConfigError { message: "two CORS policies are named '${p.name}'" } }
+        for h in p.expose_headers {
+            if (try http.validate_header_value("Access-Control-Expose-Headers", h)).is_err() || h.contains(",") || h.trim().is_empty() {
+                fail ConfigError { message: "CORS policy '${p.name}' exposes an invalid header name '$h'" }
+            }
+        }
+        policies.push(CorsPolicy { name: p.name.clone(), config: p.config.clone(), expose_headers: p.expose_headers.clone() })
+    }
+    let default: Option<u64> = if options.default.is_empty() { .None } else { .Some(find_cors_policy(policies, options.default)?) }
+    for r in options.rules {
+        check_names(contract, r.operation, r.group, "CORS")?
+        if !r.disabled { let _ = find_cors_policy(policies, r.policy)? }
+    }
+    let routes: Vec<(http.Method, str)> = []
+    let route_policies: Vec<Option<u64>> = []
+    for ep in contract.endpoints {
+        routes.push((ep.method, ep.path.clone()))
+        // The most specific rule wins: an operation's, then the longest group's.
+        let best: Option<(u64, Option<u64>)> = .None
+        for r in options.rules {
+            if !covers(r.operation, r.group, ep) { continue }
+            let rank: u64 = if r.operation.is_empty() { r.group.len() } else { std.u64.MAX }
+            let chosen: Option<u64> = if r.disabled { .None } else { .Some(find_cors_policy(policies, r.policy)?) }
+            let better: bool = match best {
+                .None => true,
+                .Some(b) => rank >= b.0,
+            }
+            if better { best = .Some((rank, chosen)) }
+        }
+        route_policies.push(match best {
+            .Some(b) => b.1,
+            .None => default,
+        })
+    }
+    CorsPlan { policies, default, routes, route_policies }
+}
+
+/// The policy of the endpoint `req` reached, or the default for a request no endpoint matched.
+priv fn request_policy(plan: CorsPlan, meta: http.RequestMeta, req: http.Request) -> Option<u64> {
+    if meta.match_status != 200 { return plan.default }
+    match route_index(plan.routes, req) {
+        .Some(i) => plan.route_policies[i],
+        .None => plan.default,
+    }
+}
+
+/// The policy of the endpoint a preflight asks about: the route whose pattern matches the path,
+/// for the method in `Access-Control-Request-Method`. The default when none does.
+priv fn preflight_policy(plan: CorsPlan, req: http.Request) -> Option<u64> {
+    let wanted: str = (req.header("Access-Control-Request-Method") ?? "").trim()
+    let path: str = std.text.from_utf8_lossy(req.path())
+    for i in 0u64..plan.routes.len() {
+        let method: str = method_token(plan.routes[i].0)
+        if (method == wanted || (method == "GET" && wanted == "HEAD")) && pattern_matches(plan.routes[i].1, path) { return plan.route_policies[i] }
+    }
+    plan.default
+}
+
+/// `res` with the CORS headers of `req`'s endpoint, and its exposed headers when the origin is
+/// allowed.
+priv fn with_cors(plan: CorsPlan, meta: http.RequestMeta, req: http.Request, move res: http.Response) -> http.Response {
+    let .Some(p) = request_policy(plan, meta, req) else { return res }
+    let policy: CorsPolicy = plan.policies[p].clone()
+    req.apply_cors(mut res, policy.config)
+    if policy.expose_headers.is_empty() || res.header("Access-Control-Allow-Origin") is .None { return res }
+    if res.header("Access-Control-Expose-Headers") is .Some(_) { return res }
+    res.with_header("Access-Control-Expose-Headers", std.text.join(policy.expose_headers, ", "))
+}
+
+/// Whether route pattern `pattern` (`/todos/{id}`, `/files/{*rest}`) matches `path`.
+priv fn pattern_matches(pattern: str, path: str) -> bool {
+    let want: Vec<str> = pattern.split("/")
+    let got: Vec<str> = path.split("/")
+    for i in 0u64..want.len() {
+        let w: str = want[i].clone()
+        if w.starts_with("{*") { return i < got.len() }
+        if i >= got.len() { return false }
+        if w.starts_with("{") && w.ends_with("}") {
+            if got[i].is_empty() { return false }
+        } else if w != got[i] {
+            return false
+        }
+    }
+    want.len() == got.len()
+}
+
+priv fn method_token(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}

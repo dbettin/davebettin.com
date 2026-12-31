@@ -1,0 +1,92 @@
+/// [[Problems]]: one place that shapes every error answer, .NET's `AddProblemDetails`
+/// with `CustomizeProblemDetails` and `UseStatusCodePages`.
+namespace plasma.results
+
+/// What [[Problems]] does to error answers.
+@derive(Copy)
+pub struct ProblemOptions {
+    /// Turn error answers with no body or a plain-text one, such as the router's `404` and
+    /// `405`, into RFC 9457 problems for their status, keeping their headers (.NET's
+    /// `UseStatusCodePages`). Answers with JSON, HTML or any other type are left as they are.
+    pub replace_plain: bool = true,
+    /// Add `traceId`, the W3C trace id of the request's `traceparent`, so a client's report
+    /// leads to the request's log line and span. Requests without one get none.
+    pub trace_id: bool = true,
+    /// Add `instance`, the request's path without its query.
+    pub instance: bool = true,
+}
+
+/// Extension members for every problem, after .NET's `CustomizeProblemDetails`: each pair is a
+/// member name and its value as JSON text, such as `("region", "\"eu-west-1\"")`. Members the
+/// problem already has are kept; invalid JSON values are skipped.
+pub service ProblemExtensions {
+    fn extensions(meta: http.RequestMeta, req: http.Request, status: u16) -> Vec<(str, str)>
+}
+
+/// No extension members.
+pub layer ProblemExtensions.None: ProblemExtensions {
+    fn extensions(_meta: http.RequestMeta, _req: http.Request, _status: u16) -> Vec<(str, str)> { [] }
+}
+
+/// Shapes every `4xx` and `5xx` answer, refusals from the request head included: problems get
+/// `instance`, `traceId` and the [[ProblemExtensions]] members, and bodiless or plain-text error
+/// answers become problems first. Members a problem already has, such as the `errors` of a
+/// validation problem, are kept. Provide it after `plasma.authz.Authorize` and the rate limits,
+/// so their refusals are shaped too.
+pub layer Problems(options: ProblemOptions): http.Exchange needs { http.Exchange, ProblemExtensions } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match http.Exchange.check_head(meta, req) {
+            .Reply(res) => http.ExchangeHeadVerdict.Reply(shape(options, meta, req, move res)),
+            other => other,
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => http.Outcome.Reply(shape(options, meta, req, move res)),
+            other => other,
+        }
+    }
+    ..
+}
+
+priv fn shape(options: ProblemOptions, meta: http.RequestMeta, req: http.Request, move res: http.Response) -> http.Response needs { ProblemExtensions } {
+    if res.status < 400 || res.status > 599 { return res }
+    let media: str = res.content_type.ascii_lower_str()
+    let is_problem: bool = media.starts_with(http.PROBLEM_MEDIA_TYPE)
+    if !is_problem {
+        let plain: bool = res.body.is_empty() || media.starts_with("text/plain")
+        if !options.replace_plain || !plain || res.body is .SizedEmpty(_) { return res }
+        res.body = http.Body.Text(std.json.encode(http.ProblemDetails.from_status(res.status)))
+        res.content_type = http.PROBLEM_MEDIA_TYPE
+    }
+    let members: Vec<(str, str)> = []
+    if options.instance { members.push(("instance", std.json.encode(std.text.from_utf8_lossy(req.path())))) }
+    if options.trace_id {
+        if meta.trace is .Some(ctx) { members.push(("traceId", std.json.encode(ctx.trace_id.to_hex()))) }
+    }
+    for m in ProblemExtensions.extensions(meta, req, res.status) { members.push((m.0.clone(), m.1.clone())) }
+    let .Ok(text) = (try std.text.from_utf8_slice(res.body.as_bytes())) else { return res }
+    res.body = http.Body.Text(with_members(text, members))
+    res
+}
+
+/// The JSON object `object` with each of `members` it lacks added at the end. `object` comes
+/// back unchanged when it isn't a JSON object.
+pub fn with_members(object: str, members: Vec<(str, str)>) -> str {
+    let .Ok(parsed) = (try std.json.Value.parse(object)) else { return object.clone() }
+    if !parsed.is_object() { return object.clone() }
+    let added: str = ""
+    let seen: Vec<str> = []
+    for m in members {
+        if parsed.get_view(m.0) is .Some(_) || seen.contains(m.0) { continue }
+        if (try std.json.Value.parse(m.1)).is_err() { continue }
+        seen.push(m.0.clone())
+        added.push(",${std.json.encode(m.0)}:${m.1}")
+    }
+    if added.is_empty() { return object.clone() }
+    let body: str = object.trim()
+    let inner: str = body[1..body.len() - 1].trim()
+    // An empty object takes the members without the leading comma.
+    if inner.is_empty() { "{${added[1..]}}" } else { "{$inner$added}" }
+}

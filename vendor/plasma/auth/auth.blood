@@ -1,0 +1,502 @@
+/// Authentication in the style of ASP.NET Core: an [[Authenticator]] turns a request's
+/// credentials into a `plasma.core.Principal` (.NET's `ClaimsPrincipal`), and `plasma.authz.Authorize` decides what
+/// that principal may call.
+///
+/// Handlers reach the caller in one of two ways. [[CurrentUser]] is a service the app provides
+/// per request, after Effect's security middleware that `provides: CurrentUser`; or a handler
+/// takes `@http.request(req)` and calls [[user]].
+///
+/// Each scheme has a name, as .NET's `AddAuthentication().AddJwtBearer("Entra", ...)` does, and
+/// an API can accept several: provide one scheme's layer, then an `Also` layer for each other
+/// scheme. Each `Also` layer answers the credentials it recognizes and passes the rest to the
+/// schemes provided before it. The first scheme that
+/// recognizes a credential decides; a credential it recognizes and then refuses fails there and
+/// isn't offered to the others. `plasma.authz.Policy.accept_schemes` limits an endpoint to some
+/// of them, as `AuthenticationSchemes` on a .NET policy does.
+///
+///     provide {
+///         plasma.jose.JwtKeys.Static(entra_keys),
+///         plasma.auth.Authenticator.JwtBearerKeys(entra),   // scheme "Bearer", issuer Entra ID
+///         plasma.auth.Authenticator.AlsoApiKeys(keys),      // scheme "ApiKey", tried first
+///     } { ... }
+///
+/// Three schemes ship. [[Authenticator.JwtBearer]] is .NET's `AddJwtBearer` with one signing
+/// key: it verifies HMAC or Ed25519 JWTs with Blood's `jwt` package (pinned algorithm, required
+/// `exp`, `iss`, `aud` and `sub`, a small clock skew). [[Authenticator.JwtBearerKeys]] verifies
+/// RS256/384, PS256/384, ES256/384 and EdDSA tokens from an identity provider's keys (see
+/// `plasma.jose`).
+/// [[Authenticator.ApiKeys]] is for service-to-service keys compared in constant time. Handlers
+/// that need the caller read it with [[user]].
+namespace plasma.auth
+
+/// What a scheme made of a request's credentials.
+@derive(Eq, Show)
+pub enum AuthResult {
+    /// The request carried no credentials for this scheme.
+    NoResult,
+    Success(plasma.core.Principal),
+    /// Scheme `scheme` recognized the request's credentials, and they didn't verify. The
+    /// reason is for logs only; it is never sent to the client.
+    Failure { scheme: str, reason: str },
+}
+
+/// One authentication scheme, as [[Authenticator.schemes]] lists it.
+@derive(Eq, Show)
+pub struct Scheme {
+    /// The name, which `plasma.core.Principal.scheme` carries and policies accept by.
+    pub name: str,
+    pub kind: SchemeKind,
+}
+
+/// How a scheme reads credentials, which decides its `WWW-Authenticate` challenge.
+@derive(Eq, Show)
+pub enum SchemeKind {
+    /// `Authorization: Bearer` tokens from `issuer`.
+    Bearer { issuer: str },
+    /// A key in the request header `header`.
+    ApiKey { header: str },
+    /// Anything else, challenged with `challenge`, or not at all when it is `""`.
+    Other { challenge: str },
+}
+
+/// Authenticates requests. The default authenticates nobody, so every protected endpoint
+/// answers `401` until an app provides a scheme.
+pub shareable service Authenticator default Authenticator.None {
+    fn authenticate(req: http.Request) -> AuthResult
+    /// Every scheme, in the order requests try them.
+    fn schemes() -> Vec<Scheme>
+}
+
+/// Authenticates nobody.
+pub layer Authenticator.None: Authenticator {
+    fn authenticate(_req: http.Request) -> AuthResult { .NoResult }
+    fn schemes() -> Vec<Scheme> { [] }
+}
+
+/// The `WWW-Authenticate` challenges for a `401` on an endpoint that accepts `accepted` (every
+/// scheme when it is empty): one per scheme, in the order they're tried. `failed` names the
+/// scheme whose credentials didn't verify, or is `""`; a bearer scheme then answers
+/// `error="invalid_token"`. Bearer schemes share one challenge, since a client can't tell them
+/// apart by it.
+pub fn challenges(accepted: [str], failed: str) -> Vec<str> needs { Authenticator } {
+    let out: Vec<str> = []
+    let bearer_at: Option<u64> = .None
+    for s in Authenticator.schemes() {
+        if !accepted.is_empty() && !listed(accepted, s.name) { continue }
+        match s.kind {
+            .Bearer { .. } => {
+                if bearer_at.is_none() {
+                    bearer_at = .Some(out.len())
+                    out.push("Bearer")
+                }
+                if s.name == failed && bearer_at is .Some(i) { out[i] = "Bearer error=\"invalid_token\"" }
+            },
+            .ApiKey { header } => out.push("ApiKey header=\"$header\""),
+            .Other { challenge } => if !challenge.is_empty() { out.push(challenge.clone()) },
+        }
+    }
+    out
+}
+
+/// A `401` problem carrying [[challenges]] for `accepted` and `failed`.
+pub fn unauthorized(accepted: [str], failed: str) -> http.Response needs { Authenticator } {
+    let res: http.Response = plasma.results.unauthorized("")
+    for c in challenges(accepted, failed) { res = res.with_added_header("WWW-Authenticate", c) }
+    res
+}
+
+/// `auth` as an endpoint that accepts only `accepted` sees it: a caller or failure from another
+/// scheme counts as no credentials, as if that scheme hadn't run. Every scheme counts when
+/// `accepted` is empty.
+pub fn accepted_result(move auth: AuthResult, accepted: [str]) -> AuthResult {
+    if accepted.is_empty() { return auth }
+    let scheme: str = match auth {
+        .Success(p) => p.scheme.clone(),
+        .Failure { scheme, .. } => scheme.clone(),
+        .NoResult => return auth,
+    }
+    if listed(accepted, scheme) { auth } else { .NoResult }
+}
+
+priv fn listed(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+/// Whether the scheme named `name` takes bearer tokens.
+pub fn is_bearer(name: str) -> bool needs { Authenticator } {
+    for s in Authenticator.schemes() {
+        if s.name == name { return s.kind is .Bearer { .. } }
+    }
+    false
+}
+
+
+/// The caller of `req`, for handlers that take `@http.request(req)`. Fails with `401` when the
+/// request isn't authenticated, which only happens on endpoints `plasma.authz.Authorize` lets anonymous
+/// callers reach.
+pub fn user(req: http.Request) -> plasma.core.Principal needs { Authenticator } fails { http.Answered } {
+    match Authenticator.authenticate(req) {
+        .Success(p) => p,
+        .NoResult => fail http.Answered { answer: unauthorized([], "") },
+        .Failure { scheme, .. } => fail http.Answered { answer: unauthorized([], scheme) },
+    }
+}
+
+/// The caller of `req`, or `.None` when it isn't authenticated.
+pub fn user_opt(req: http.Request) -> Option<plasma.core.Principal> needs { Authenticator } {
+    if Authenticator.authenticate(req) is .Success(p) { .Some(p) } else { .None }
+}
+
+/// The caller of the request being handled. An app provides it per request with
+/// [[CurrentUser.Of]], next to its handler layer, so handlers declare `needs { CurrentUser }`
+/// instead of taking the request:
+///
+///     fn handle(mut req: http.Request) -> http.Response {
+///         let caller: Option<plasma.core.Principal> = plasma.auth.user_opt(req)
+///         provide { plasma.auth.CurrentUser.Of(caller), TodosLive, Todos.Http.App } { http.App.handle(mut req) }
+///     }
+pub service CurrentUser {
+    /// The caller, or a `401` when the request isn't authenticated (only possible on endpoints
+    /// anonymous callers may reach).
+    fn get() -> plasma.core.Principal fails { http.Answered }
+    /// The caller, or `.None` for an anonymous request.
+    fn find() -> Option<plasma.core.Principal>
+}
+
+/// The current user for one request.
+pub layer CurrentUser.Of(caller: Option<plasma.core.Principal>): CurrentUser {
+    fn get() -> plasma.core.Principal fails { http.Answered } {
+        let .Some(p) = caller else { fail http.Answered { answer: plasma.results.unauthorized("") } }
+        p.clone()
+    }
+    fn find() -> Option<plasma.core.Principal> { caller.clone() }
+}
+
+// ── JWT bearer ──────────────────────────────────────────────────────────────────────────────
+
+/// How [[Authenticator.JwtBearer]] and [[Authenticator.JwtBearerKeys]] validate tokens, after
+/// .NET's `TokenValidationParameters`. Issuer and audience are required: a token minted for
+/// another API must not work here. So is a non-empty `sub`, since the principal's identity rests
+/// on it.
+pub struct JwtBearerOptions {
+    /// The scheme's name. Give each bearer scheme its own name when an API accepts several.
+    pub scheme: str = "Bearer",
+    /// The `iss` every token must carry.
+    pub issuer: str,
+    /// The `aud` every token must include: this API's identifier.
+    pub audience: str,
+    /// The `typ` header every token must carry, compared without ASCII case and an
+    /// `application/` prefix, or `.None` (the default) to accept any. Set `.Some("at+jwt")`,
+    /// RFC 9068's access-token type, when the issuer marks its access tokens that way, so an
+    /// ID token, which can share the issuer, audience and keys, is refused. Entra ID and Google
+    /// don't, so the check is off unless an app turns it on.
+    pub token_type: Option<str> = .None,
+    /// Allowed clock skew for `exp` and `nbf`, in seconds. .NET defaults to 300; a minute is
+    /// enough between servers with synchronized clocks.
+    pub clock_skew_secs: u64 = 60,
+    /// The claim holding roles, as a string or an array of strings.
+    pub role_claim: str = "roles",
+    /// The claim holding scopes, as a space-separated string (RFC 9068) or an array (`scp`).
+    pub scope_claim: str = "scope",
+    /// Tokens longer than this are refused before any parsing.
+    pub max_token_bytes: u64 = 8192,
+}
+
+/// Validates `Authorization: Bearer` JWTs signed with `key`. Only `key`'s algorithm is
+/// accepted, so `alg: none` and algorithm-confusion tokens fail. `exp`, `iss`, `aud` and `sub`
+/// are required.
+pub layer Authenticator.JwtBearer(move key: jwt.VerifyingKey, options: JwtBearerOptions): Authenticator needs { std.sys.Clock } {
+    fn authenticate(req: http.Request) -> AuthResult {
+        match bearer_token(req, options) {
+            .Ok(token) => verify_hmac(token, key, options),
+            .Err(r) => r,
+        }
+    }
+
+    fn schemes() -> Vec<Scheme> { [bearer_scheme(options)] }
+}
+
+/// [[Authenticator.JwtBearer]] as one more scheme, tried before the schemes provided before it,
+/// which answer every request it doesn't recognize: one without a bearer token, or with a
+/// token whose unverified `iss` isn't `options.issuer`. A token no scheme's issuer matches fails
+/// here.
+pub layer Authenticator.AlsoJwtBearer(move key: jwt.VerifyingKey, options: JwtBearerOptions): Authenticator needs { std.sys.Clock, Authenticator } {
+    fn authenticate(req: http.Request) -> AuthResult {
+        let token: str = match bearer_token(req, options) {
+            .Ok(t) => t,
+            .Err(.NoResult) => return Authenticator.authenticate(req),
+            .Err(r) => return r,
+        }
+        if !issued_by(token, options.issuer) { return elsewhere(req, options.scheme) }
+        verify_hmac(token, key, options)
+    }
+
+    fn schemes() -> Vec<Scheme> { with_scheme(bearer_scheme(options), Authenticator.schemes()) }
+}
+
+/// Validates `Authorization: Bearer` JWTs signed with RS256, RS384, PS256, PS384, ES256, ES384 or EdDSA by a key
+/// from `plasma.jose.JwtKeys`: identity providers such as Entra ID, Auth0, Okta or Keycloak,
+/// whose keys `plasma.jwks.Discover` fetches. The token's `kid` picks the key and each key
+/// pins its algorithm. The claims are checked as [[Authenticator.JwtBearer]] checks them.
+pub layer Authenticator.JwtBearerKeys(options: JwtBearerOptions): Authenticator needs { std.sys.Clock, plasma.jose.JwtKeys } {
+    fn authenticate(req: http.Request) -> AuthResult {
+        match bearer_token(req, options) {
+            .Ok(token) => verify_with_keys(token, options),
+            .Err(r) => r,
+        }
+    }
+
+    fn schemes() -> Vec<Scheme> { [bearer_scheme(options)] }
+}
+
+/// [[Authenticator.JwtBearerKeys]] as one more scheme, as [[Authenticator.AlsoJwtBearer]] adds
+/// one. It uses the `plasma.jose.JwtKeys` provided before it, so each issuer keeps its own keys,
+/// and a token for another issuer never makes it fetch keys.
+pub layer Authenticator.AlsoJwtBearerKeys(options: JwtBearerOptions): Authenticator needs { std.sys.Clock, plasma.jose.JwtKeys, Authenticator } {
+    fn authenticate(req: http.Request) -> AuthResult {
+        let token: str = match bearer_token(req, options) {
+            .Ok(t) => t,
+            .Err(.NoResult) => return Authenticator.authenticate(req),
+            .Err(r) => return r,
+        }
+        if !issued_by(token, options.issuer) { return elsewhere(req, options.scheme) }
+        verify_with_keys(token, options)
+    }
+
+    fn schemes() -> Vec<Scheme> { with_scheme(bearer_scheme(options), Authenticator.schemes()) }
+}
+
+priv fn bearer_scheme(options: JwtBearerOptions) -> Scheme {
+    Scheme { name: options.scheme.clone(), kind: .Bearer { issuer: options.issuer.clone() } }
+}
+
+priv fn verify_hmac(token: str, key: jwt.VerifyingKey, options: JwtBearerOptions) -> AuthResult needs { std.sys.Clock } {
+    let now: i64 = std.time.wall_ns() / 1_000_000_000
+    let verified: Result<jwt.Token, jwt.Error> = try jwt.verify(token, key, claim_policy(options, now, jwt.AlgorithmSet.only(key.algorithm())))
+    let .Ok(t) = verified else { return failure(options.scheme, "the token failed validation") }
+    principal_result(t.claims, t.payload_json, options)
+}
+
+priv fn verify_with_keys(token: str, options: JwtBearerOptions) -> AuthResult needs { std.sys.Clock, plasma.jose.JwtKeys } {
+    let now: i64 = std.time.wall_ns() / 1_000_000_000
+    let policy: jwt.Validation = claim_policy(options, now, jwt.AlgorithmSet.empty())
+    let peeked: Result<plasma.jose.Header, plasma.jose.Refused> = try plasma.jose.peek_header(token, policy.limits)
+    let .Ok(header) = peeked else { return failure(options.scheme, "the token's header is unacceptable") }
+    let keys: Vec<plasma.jose.JwtKey> = plasma.jose.JwtKeys.find(header.kid)
+    let verified: Result<plasma.jose.Verified, plasma.jose.Refused> = try plasma.jose.verify(token, keys, policy)
+    match verified {
+        .Ok(v) => principal_result(v.claims, v.payload_json, options),
+        .Err(r) => failure(options.scheme, r.reason),
+    }
+}
+
+priv fn failure(scheme: str, reason: str) -> AuthResult { .Failure { scheme: scheme.clone(), reason: reason.clone() } }
+
+/// `mine`, tried first, then the schemes below it.
+priv fn with_scheme(move mine: Scheme, below: Vec<Scheme>) -> Vec<Scheme> {
+    let out: Vec<Scheme> = [mine]
+    for s in below { out.push(s.clone()) }
+    out
+}
+
+/// What the schemes below make of a bearer token `scheme` passed on. A token none of them
+/// recognizes fails in `scheme`, rather than counting as no credentials.
+priv fn elsewhere(req: http.Request, scheme: str) -> AuthResult needs { Authenticator } {
+    match Authenticator.authenticate(req) {
+        .NoResult => failure(scheme, "no scheme takes tokens from this issuer"),
+        r => r,
+    }
+}
+
+/// Whether `token` names `issuer` as its `iss`, unverified, for routing it to its scheme.
+priv fn issued_by(token: str, issuer: str) -> bool {
+    if token_issuer(token) is .Some(iss) { iss == issuer } else { false }
+}
+
+/// The `iss` claim of `token`, unverified.
+priv fn token_issuer(token: str) -> Option<str> {
+    let parts: Vec<str> = token.split(".")
+    if parts.len() != 3 { return .None }
+    let raw: Vec<u8> = (try std.enc.base64_decode_vec_with(std.bytes.of_str(parts[1]), .UrlNoPad, .Strict)).ok() ?? return .None
+    let found: Result<Option<str>, std.json.Bad> = try {
+        let root: std.json.Cursor = std.json.Cursor.new(raw)
+        let iss: Option<str> = .None
+        loop {
+            let .Some(f) = root.next_field()? else { break }
+            if f.key_str()? == "iss" && f.value.kind()? is .Str { iss = .Some(f.value.as_str()?) }
+        }
+        iss
+    }
+    found.ok() ?? .None
+}
+
+/// The bearer token in `req`, or what to answer without one: `.NoResult` when the request
+/// carries no bearer credentials, and `.Failure` for a malformed or oversized one.
+priv fn bearer_token(req: http.Request, options: JwtBearerOptions) -> Result<str, AuthResult> {
+    let .Some(header) = req.header("Authorization") else { return .Err(.NoResult) }
+    let lower: str = std.text.ascii_lower_str(header.trim())
+    if !(lower == "bearer" || lower.starts_with("bearer ")) { return .Err(.NoResult) }
+    let .Some(token) = req.bearer() else { return .Err(failure(options.scheme, "malformed bearer token")) }
+    if token.len() > options.max_token_bytes { return .Err(failure(options.scheme, "token too large")) }
+    .Ok(token)
+}
+
+/// The registered-claim checks for `options` at `now`, allowing `algorithms`.
+priv fn claim_policy(options: JwtBearerOptions, now: i64, algorithms: jwt.AlgorithmSet) -> jwt.Validation {
+    let v: jwt.Validation = jwt.Validation.with_algorithms(algorithms, now)
+    v.leeway = options.clock_skew_secs
+    v.require_exp = true
+    v.require_iss = true
+    v.require_aud = true
+    v.require_sub = true
+    v.issuer = .Some(options.issuer.clone())
+    v.audience = .Some(options.audience.clone())
+    v.required_typ = options.token_type.clone()
+    v
+}
+
+/// The principal a verified token describes, or a failure when it has no subject.
+priv fn principal_result(claims: jwt.Claims, payload: str, options: JwtBearerOptions) -> AuthResult {
+    let subject: str = claims.sub.clone() ?? ""
+    if subject.is_empty() { return failure(options.scheme, "the token has no subject") }
+    let p: plasma.core.Principal = plasma.core.Principal { subject, scheme: options.scheme.clone(), issuer: claims.iss.clone() ?? "" }
+    let read: Result<(), std.json.Bad> = try add_claims(mut p, payload, options)
+    match read {
+        .Ok(()) => .Success(p),
+        .Err(_) => failure(options.scheme, "the token's claims are unreadable"),
+    }
+}
+
+/// Adds the roles, scopes and other claims in `payload` to `p`.
+priv fn add_claims(mut p: plasma.core.Principal, payload: str, options: JwtBearerOptions) fails { std.json.Bad } {
+    let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(payload))
+    loop {
+        let .Some(f) = root.next_field()? else { break }
+        let name: str = f.key_str()?
+        if is_registered(name) { continue }
+        let values: Vec<str> = claim_values(f.value)?
+        if name == options.role_claim {
+            for v in values { p.roles.push(v.clone()) }
+        } else if name == options.scope_claim || name == "scp" {
+            for v in values {
+                for s in v.split(" ") {
+                    if !s.is_empty() && !p.scopes.contains(s) { p.scopes.push(s.clone()) }
+                }
+            }
+        } else {
+            for v in values { p.claims.push((name.clone(), v.clone())) }
+        }
+    }
+}
+
+/// Whether `name` is a registered claim the principal doesn't keep: `iss` and `sub` have their
+/// own fields, and `aud`, `exp`, `nbf` and `iat` were checked when the token was. `jti` stays, as
+/// the one claim that names the token itself, for logs and revocation lists.
+priv fn is_registered(name: str) -> bool {
+    name == "iss" || name == "sub" || name == "aud" || name == "exp" || name == "nbf" || name == "iat"
+}
+
+/// A claim's values: a string's text, an array's items one by one, and any other value as its
+/// JSON text, such as `true`, `42` or `{"country":"NZ"}`. `null` has no value.
+priv fn claim_values(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.kind()? is .Array {
+        let items: std.json.Cursor = c
+        loop {
+            let .Some(item) = items.next_elem()? else { break }
+            if claim_value(item)? is .Some(v) { out.push(v) }
+        }
+    } else if claim_value(c)? is .Some(v) {
+        out.push(v)
+    }
+    out
+}
+
+priv fn claim_value(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => .None,
+        .Str => .Some(c.as_str()?),
+        _ => .Some(std.text.from_utf8_slice(c.raw()?) ?? ""),
+    }
+}
+
+// ── API keys ────────────────────────────────────────────────────────────────────────────────
+
+/// One API key and the principal it stands for.
+pub struct ApiKey {
+    pub key: str,
+    pub principal: plasma.core.Principal,
+}
+
+/// Where [[Authenticator.ApiKeys]] reads keys and which keys it knows.
+pub struct ApiKeyOptions {
+    /// The scheme's name.
+    pub scheme: str = "ApiKey",
+    pub header: str = "X-API-Key",
+    pub keys: Vec<ApiKey> = [],
+}
+
+/// Authenticates a key in `options.header`. The layer keeps each key's SHA-256 digest, taken
+/// once when it's provided, never the key itself. A presented key's digest is compared with
+/// every known digest in constant time, so timing reveals neither the key nor which one matched.
+/// A `401` carries the challenge `ApiKey header="X-API-Key"`, naming the header to send.
+pub layer Authenticator.ApiKeys(options: ApiKeyOptions): Authenticator {
+    let known: Vec<KnownKey> = known_keys(options)
+
+    fn authenticate(req: http.Request) -> AuthResult { api_key_result(req, known, options) }
+
+    fn schemes() -> Vec<Scheme> { [api_key_scheme(options)] }
+}
+
+/// [[Authenticator.ApiKeys]] as one more scheme, tried before the schemes provided before it,
+/// which answer requests without `options.header`.
+pub layer Authenticator.AlsoApiKeys(options: ApiKeyOptions): Authenticator needs { Authenticator } {
+    let known: Vec<KnownKey> = known_keys(options)
+
+    fn authenticate(req: http.Request) -> AuthResult {
+        match api_key_result(req, known, options) {
+            .NoResult => Authenticator.authenticate(req),
+            r => r,
+        }
+    }
+
+    fn schemes() -> Vec<Scheme> { with_scheme(api_key_scheme(options), Authenticator.schemes()) }
+}
+
+priv fn api_key_scheme(options: ApiKeyOptions) -> Scheme {
+    Scheme { name: options.scheme.clone(), kind: .ApiKey { header: options.header.clone() } }
+}
+
+priv fn api_key_result(req: http.Request, known: Vec<KnownKey>, options: ApiKeyOptions) -> AuthResult {
+    let .Some(sent) = req.header(options.header) else { return .NoResult }
+    if sent.is_empty() { return failure(options.scheme, "empty API key") }
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(sent))
+    let found: Option<u64> = .None
+    for i in 0..known.len() {
+        if std.crypto.ct_eq(digest, known[i].digest) && found.is_none() { found = .Some(i) }
+    }
+    match found {
+        .Some(i) => {
+            let p: plasma.core.Principal = known[i].principal.clone()
+            p.scheme = options.scheme.clone()
+            .Success(p)
+        },
+        .None => failure(options.scheme, "unknown API key"),
+    }
+}
+
+priv struct KnownKey {
+    digest: [u8; 32]
+    principal: plasma.core.Principal
+}
+
+priv fn known_keys(options: ApiKeyOptions) -> Vec<KnownKey> {
+    let out: Vec<KnownKey> = []
+    for k in options.keys {
+        out.push(KnownKey { digest: std.crypto.sha256(std.bytes.of_str(k.key)), principal: k.principal.clone() })
+    }
+    out
+}

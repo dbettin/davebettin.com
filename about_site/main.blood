@@ -1,0 +1,51 @@
+/// Serves the about site:
+///
+///     blood build about_site.main -o /tmp/about-site
+///     /tmp/about-site 8000 --assets about_site/static
+namespace about_site
+
+priv const USAGE: str = "usage: about_site [PORT] [--assets DIR]"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    let port_arg: str = ""
+    let assets: str = "about_site/static"
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--assets" && i + 1 < args.len() {
+            assets = args[i + 1].clone()
+            i += 2
+        } else if port_arg.is_empty() && !args[i].starts_with("--") {
+            port_arg = args[i].clone()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    let served: Result<(), str> = try {
+        let port: u16 = if port_arg.is_empty() { 8000 } else { std.num.parse_u64(port_arg)?.to_u16() }
+        std.sys.Stdio.eprintln("about_site: serving http://localhost:$port with assets from $assets")
+        provide {
+            plasma.web.Assets.Dir(assets),
+            SiteLive,
+            Site.Http.App,
+            http.Exchange.FromApp,
+            plasma.harden.SecurityHeaders(plasma.harden.HeaderPolicy {}),
+            http.SseHub.None,
+        } {
+            plasma.host.serve(port)?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(std.text.show(std.sys.IoError { kind, path })),
+        std.Malformed { .. } => .Err("PORT must be a number"),
+        std.Overflow { .. } => .Err("PORT is too large"),
+        _ => .Err("routes conflict"),
+    }
+    if served is .Err(message) {
+        std.sys.Stdio.eprintln("about_site: $message")
+        return 1
+    }
+    0
+}

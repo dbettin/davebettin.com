@@ -1,0 +1,95 @@
+/// Serving several HTTP surfaces on one server.
+///
+/// Blood's `http` serves one `http.Exchange`. [[WithApp]] puts an `http.App`, such as the
+/// `{T}.Http.App` of a `@derive(http.Api)` service, next to the exchange below it, so a REST API and
+/// the MCP endpoint (`mcp.http.Endpoint`) answer on the same port. Route ids split the two: the
+/// app registers from 0, and the exchange below registers from `first_inner_id` up.
+///
+/// Middleware such as authorization, CORS and security headers wraps [[WithApp]] and sees
+/// every request, whichever side answers it.
+namespace plasma.host
+
+/// Serves `http.App` for route ids below `first_inner_id`, and the `http.Exchange` below for
+/// the rest. Unmatched requests go to the app, which answers `404` or `405`. Registering fails
+/// with `http.RouteConflict.DuplicateRouteId` when the app has more than `first_inner_id` routes.
+pub layer WithApp(first_inner_id: u32): http.Exchange needs { http.Exchange, http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let before: u64 = b.len()
+        http.App.routes(mut b)?
+        if b.len() - before > first_inner_id.to_u64() {
+            fail http.RouteConflict.DuplicateRouteId { id: first_inner_id }
+        }
+        http.Exchange.routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if serves_app(meta.route_id, first_inner_id) { http.ExchangeHeadVerdict.Proceed } else { http.Exchange.check_head(meta, req) }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if serves_app(meta.route_id, first_inner_id) {
+            http.Outcome.Reply(http.App.handle(mut req))
+        } else {
+            http.Exchange.handle(meta, mut req, body)
+        }
+    }
+    ..
+}
+
+/// Whether the app answers route `id`: one of its own, or no route at all.
+priv fn serves_app(id: u32, first_inner_id: u32) -> bool {
+    id == http.NO_ROUTE || id < first_inner_id
+}
+
+/// Serves the provided `http.Exchange` on loopback `port` until the process stops, with no
+/// worker, pipe or tick lanes. The caller provides `http.SseHub`, shared with any layer that
+/// streams, such as `mcp.http.Endpoint`.
+pub fn serve(port: u16, options: http.ServeOptions = http.ServeOptions {}) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
+        http.serve_exchange(port, options)?
+    }
+}
+
+/// Serves on `threads` threads (one when `threads` is 0) that each accept connections on
+/// loopback `port`; the kernel spreads connections between them. Each thread calls `shard`
+/// with its listener: `shard` provides that thread's `http.Exchange` stack and returns what
+/// [[serve_on]] returns. Services shared between threads, such as a store or an
+/// `plasma.auth.Authenticator`, must be `shareable` and provided around this call. Returns
+/// the first thread's failure once every thread stops.
+pub fn serve_parallel(port: u16, threads: u64, shard: std.os.Fd -> Result<(), std.sys.IoError>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    scope {
+        let shards: Vec<std.tasks.Task<(), std.sys.IoError>> = Vec.new_linear<std.tasks.Task<(), std.sys.IoError>>()
+        for _ in 0..(if threads == 0 { 1 } else { threads }) {
+            shards.push_linear(fork { run_shard(port, shard)? })
+        }
+        let failed: Option<std.sys.IoError> = .None
+        for t in move shards {
+            match std.tasks.Task.join(move t) {
+                .Ok(_) => (),
+                .Err(e) => if failed.is_none() { failed = .Some(e) },
+            }
+        }
+        if failed is .Some(e) { fail e.clone() }
+    }
+}
+
+priv fn run_shard(port: u16, shard: std.os.Fd -> Result<(), std.sys.IoError>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = http.listen_reuseport(port)?
+    defer { std.sys.Net.close_quiet(move listener) }
+    if shard(listener) is .Err(e) { fail e }
+}
+
+/// Serves the provided `http.Exchange` on `listener`, one shard of [[serve_parallel]], like
+/// [[serve]]. `http.Ticker` runs every `options.tick_ms`; it defaults to none, and
+/// `mcp.http.Relay` is the one that forwards other threads' MCP notifications. Route conflicts
+/// become a `std.sys.IoError`, so the shard's result has a single failure type.
+pub fn serve_on(listener: std.os.Fd, options: http.ServeOptions = http.ServeOptions {}) needs { http.Exchange, http.SseHub, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    provide { http.WorkerLane.None, http.PipeLane.None } {
+        try {
+            http.serve_exchange_on(listener, options)?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+            _ => fail std.sys.io(std.sys.IoKind.Other { code: 0 }, "routes conflict"),
+        }
+    }
+}

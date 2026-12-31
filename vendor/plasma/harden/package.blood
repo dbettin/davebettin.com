@@ -1,0 +1,12 @@
+/// `plasma.harden`: deployment middleware as http.Exchange layers: CORS, security headers,
+/// forwarded headers, host filtering, HTTPS redirection, rate limiting and request timeouts.
+Package {
+    name: "plasma.harden"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "plasma.core" }
+        Dep { name: "plasma.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+}

@@ -1,0 +1,101 @@
+/// Which hosts and schemes a server answers: [[AllowedHosts]] (.NET's `AllowedHosts` and
+/// `UseHostFiltering`) and [[HttpsRedirection]] (`UseHttpsRedirection`).
+namespace plasma.harden
+
+/// .NET's `AllowedHosts`: answers `400` to any request whose host isn't in `hosts`, routed or
+/// not, before anything else sees it. A pattern is a host name (`"api.example.com"`), a
+/// wildcard for its subdomains (`"*.example.com"`, which doesn't cover `example.com` itself), an
+/// address (`"10.0.0.5"`, `"[::1]"`) or `"*"` for any host. Matching ignores case and the port.
+/// A request without a host is refused, where .NET lets it through. The host comes from
+/// [[ClientInfo]], so behind a proxy with `forward_host` it is the forwarded one.
+pub layer AllowedHosts(hosts: Vec<str>): http.Exchange needs { http.Exchange, ClientInfo } fails { ConfigError } {
+    let patterns: Vec<str> = host_patterns(hosts)?
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !host_allowed(patterns, ClientInfo.of(req).host) {
+            return http.ExchangeHeadVerdict.Reply(http.Response.status_problem(400))
+        }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+/// `hosts` lowercased, refusing patterns that can't match anything.
+priv fn host_patterns(hosts: Vec<str>) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    for h in hosts {
+        let lower: str = h.trim().ascii_lower_str()
+        let name: str = if lower.starts_with("*.") { lower[2..].clone() } else { lower.clone() }
+        let ok: bool = lower == "*" || (valid_host(name) is .Some(v) && host_name(v) == name)
+        if !ok { fail ConfigError { message: "allowed host '$h' is not a host name, '*.' and a host name, or '*'" } }
+        out.push(lower)
+    }
+    out
+}
+
+/// Whether `host` (from [[Client.host]]) matches one of `patterns`.
+priv fn host_allowed(patterns: Vec<str>, host: str) -> bool {
+    if host.is_empty() { return false }
+    let name: str = host_name(host)
+    for p in patterns {
+        if p == "*" || p == name { return true }
+        if p.starts_with("*.") {
+            let suffix: view str = p[1..]
+            if name.len() > suffix.len() && name.ends_with(suffix) { return true }
+        }
+    }
+    false
+}
+
+/// How [[HttpsRedirection]] redirects.
+@derive(Copy)
+pub struct HttpsRedirectOptions {
+    /// `307` keeps the method and body and isn't cached, as .NET's default. Use `308` once
+    /// every client should go straight to HTTPS.
+    pub status: u16 = 307,
+    /// The port HTTPS is served on. The `Location` leaves it out when it is `443`.
+    pub https_port: u16 = 443,
+    /// Off passes every request through, so a program can switch redirection with a setting
+    /// and keep one layer stack.
+    pub enabled: bool = true,
+}
+
+/// `UseHttpsRedirection()`: answers a plain `http` request with a redirect to the same host,
+/// path and query over `https`, before routing. The scheme comes from [[ClientInfo]], so a
+/// TLS-terminating proxy needs [[ClientInfo.Forwarded]], or every request looks like `http`
+/// and redirects forever. A request without a valid host gets `400`, so a `Location` never
+/// carries a host the client didn't send. Provide it after [[AllowedHosts]], so only allowed
+/// hosts are redirected to.
+///
+/// An API client that sent a token over `http` has already leaked it, and many clients don't
+/// follow redirects for `POST`. Answering only on `https` is the stricter choice when the proxy
+/// can enforce it.
+pub layer HttpsRedirection(options: HttpsRedirectOptions): http.Exchange needs { http.Exchange, ClientInfo } fails { ConfigError } {
+    let redirect: HttpsRedirectOptions = checked_redirect(options)?
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !redirect.enabled { return http.Exchange.check_head(meta, req) }
+        let c: Client = ClientInfo.of(req)
+        if c.scheme is .Https { return http.Exchange.check_head(meta, req) }
+        if c.host.is_empty() { return http.ExchangeHeadVerdict.Reply(http.Response.status_problem(400)) }
+        let port: str = if redirect.https_port == 443 { "" } else { ":${redirect.https_port}" }
+        let location: str = "https://${host_name(c.host)}$port${request_target(req)}"
+        http.ExchangeHeadVerdict.Reply(http.Response.empty(redirect.status).with_header("Location", location))
+    }
+    ..
+}
+
+priv fn checked_redirect(options: HttpsRedirectOptions) -> HttpsRedirectOptions fails { ConfigError } {
+    if options.status != 301 && options.status != 302 && options.status != 307 && options.status != 308 {
+        fail ConfigError { message: "HTTPS redirect status ${options.status} is not 301, 302, 307 or 308" }
+    }
+    if options.https_port == 0 { fail ConfigError { message: "HTTPS redirect port 0 is not a port" } }
+    options
+}
+
+/// The request's path and query, as the client sent them.
+priv fn request_target(req: http.Request) -> str {
+    let path: str = std.text.from_utf8_lossy(req.path())
+    let query: str = std.text.from_utf8_lossy(req.query())
+    if query.is_empty() { path } else { "$path?$query" }
+}

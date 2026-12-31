@@ -1,0 +1,419 @@
+/// Who sent a request, and over which scheme and host, when a proxy sits in front of the server
+/// (.NET's `UseForwardedHeaders`). [[ClientInfo]] answers it. [[AllowedHosts]],
+/// [[HttpsRedirection]] and [[RateLimit]] all ask it, so the host check, the scheme and the
+/// per-client limits agree on one answer.
+namespace plasma.harden
+
+/// Options that can't work, such as a trusted proxy that isn't an address or a rule naming an
+/// operation the API doesn't have. Middleware refuses to start with them.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// The connection a request arrived on, as the deployment knows it. Blood's `http` doesn't tell
+/// middleware a connection's remote address or whether it is TLS, so the program states them.
+pub shareable service Peer {
+    /// The remote address of the connection `req` arrived on, as an IP literal such as
+    /// `"10.0.0.5"`, or `""` when unknown.
+    fn address(req: http.Request) -> str
+
+    /// Whether that connection is TLS.
+    fn is_tls(req: http.Request) -> bool
+}
+
+/// Nothing is known about connections: forwarded headers are never trusted, and every request
+/// is plain `http`.
+pub layer Peer.Unknown: Peer {
+    fn address(_req: http.Request) -> str { "" }
+    fn is_tls(_req: http.Request) -> bool { false }
+}
+
+/// Every connection comes from `address`, over TLS when `tls` is set. Right for a server only a
+/// proxy can reach, such as one listening on loopback (the `http.ServeOptions` default) behind a
+/// proxy on the same host: `Peer.Fixed("127.0.0.1", false)`. Anything else on that host can
+/// then connect as the proxy. Tests use it to play a client at an address.
+pub layer Peer.Fixed(address: str, tls: bool): Peer {
+    fn address(_req: http.Request) -> str { address.clone() }
+    fn is_tls(_req: http.Request) -> bool { tls }
+}
+
+/// Who sent a request and how, after stepping back through trusted proxies.
+@derive(Eq, Show)
+pub struct Client {
+    /// The client's IP address in canonical form, such as `"203.0.113.7"` or `"2001:db8::1"`,
+    /// or `""` when unknown.
+    pub address: str,
+    pub scheme: http.Scheme,
+    /// The host the client asked for, lowercased and with any port, such as
+    /// `"api.example.com:8443"`. `""` when the request has none or it isn't a valid host.
+    pub host: str,
+}
+
+/// Who sent a request. Provide [[ClientInfo.Direct]] when clients connect to the server itself,
+/// or [[ClientInfo.Forwarded]] behind a proxy.
+pub shareable service ClientInfo {
+    fn of(req: http.Request) -> Client
+}
+
+/// No proxy: the connection's peer is the client, and the `Host` header is the host. Forwarded
+/// headers are ignored.
+pub layer ClientInfo.Direct: ClientInfo needs { Peer } {
+    fn of(req: http.Request) -> Client { direct_client(req) }
+}
+
+/// Which header the proxy in front sets. Only that one is read, because a proxy passes the other
+/// through untouched and a client could forge it.
+@derive(Copy, Eq, Show)
+pub enum ForwardedHeader {
+    /// `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`, as nginx, HAProxy, Envoy
+    /// and the cloud load balancers send them.
+    XForwarded,
+    /// RFC 7239's `Forwarded: for=…;proto=…;host=…`.
+    Forwarded,
+}
+
+/// How [[ClientInfo.Forwarded]] reads forwarded headers.
+pub struct ForwardedOptions {
+    pub header: ForwardedHeader = .XForwarded,
+    /// The proxies allowed to set forwarded headers: addresses (`"10.0.0.5"`, `"::1"`) or
+    /// networks (`"10.0.0.0/8"`, `"fd00::/8"`), .NET's `KnownProxies` and `KnownNetworks`.
+    /// Headers from any other peer are ignored. Empty trusts nobody, where .NET trusts loopback.
+    pub trusted_proxies: Vec<str> = [],
+    /// How many proxies to step back through at most (.NET's `ForwardLimit`). Each step also
+    /// needs the address it steps from to be trusted.
+    pub forward_limit: u64 = 1,
+    /// Take the host from the forwarded header. Off by default, as in .NET: a proxy that passes
+    /// a client's `X-Forwarded-Host` through lets the client pick the host. When on, list the
+    /// hosts in [[AllowedHosts]].
+    pub forward_host: bool = false,
+}
+
+/// `UseForwardedHeaders(options)`: when the connection comes from a trusted proxy, the client
+/// is the address that proxy forwarded, with the scheme (and, with `forward_host`, the host) it
+/// forwarded. Steps back through at most `forward_limit` proxies, stopping at the first address
+/// that isn't trusted, so a client can't pick its own address by sending `X-Forwarded-For`: a
+/// trusted proxy appends the real one after anything the client sent. A value that doesn't
+/// parse stops the walk and keeps what was found before it. A proxy that sends only
+/// `X-Forwarded-Proto` (or `-Host`) sets the scheme (or host) and stays the client.
+pub layer ClientInfo.Forwarded(options: ForwardedOptions): ClientInfo needs { Peer } fails { ConfigError } {
+    let trusted: Vec<Network> = parse_networks(options)?
+
+    fn of(req: http.Request) -> Client {
+        let c: Client = direct_client(req)
+        if !in_networks(trusted, c.address) { return c }
+        let hops: Vec<Hop> = match options.header {
+            .XForwarded => x_forwarded_hops(req),
+            .Forwarded => forwarded_hops(req),
+        }
+        let i: u64 = hops.len()
+        let steps: u64 = 0
+        while i > 0 && steps < options.forward_limit && in_networks(trusted, c.address) {
+            i -= 1
+            let hop: Hop = hops[i].clone()
+            // A proxy that forwards only the scheme or host leaves `for` empty: the address
+            // stays the proxy's, and with no address there is nothing to step back to.
+            let address: str = if hop.for_.is_empty() {
+                c.address.clone()
+            } else {
+                let .Some(a) = canonical_address(hop.for_) else { break }
+                a
+            }
+            let scheme: http.Scheme = if hop.proto.is_empty() {
+                c.scheme
+            } else if hop.proto.eq_ignore_ascii_case("https") {
+                .Https
+            } else if hop.proto.eq_ignore_ascii_case("http") {
+                .Http
+            } else {
+                break
+            }
+            let host: str = if options.forward_host && !hop.host.is_empty() {
+                let .Some(h) = valid_host(hop.host) else { break }
+                h
+            } else {
+                c.host.clone()
+            }
+            c = Client { address, scheme, host }
+            steps += 1
+            if hop.for_.is_empty() { break }
+        }
+        c
+    }
+}
+
+/// The client as the connection shows it.
+priv fn direct_client(req: http.Request) -> Client needs { Peer } {
+    let scheme: http.Scheme = if Peer.is_tls(req) { .Https } else { .Http }
+    let address: str = canonical_address(Peer.address(req)) ?? ""
+    let host: str = match req.header("Host") {
+        .Some(h) => valid_host(h) ?? "",
+        .None => "",
+    }
+    Client { address, scheme, host }
+}
+
+/// One proxy's entry: the address it received the request from, and the scheme and host the
+/// request used there. Absent parts are `""`.
+@derive(Eq, Show)
+priv struct Hop {
+    for_: str,
+    proto: str,
+    host: str,
+}
+
+/// The `X-Forwarded-*` entries, aligned from the right: the last address goes with the last
+/// scheme and host, as each proxy appends one of each.
+priv fn x_forwarded_hops(req: http.Request) -> Vec<Hop> {
+    let fors: Vec<str> = header_list(req, "X-Forwarded-For")
+    let protos: Vec<str> = header_list(req, "X-Forwarded-Proto")
+    let hosts: Vec<str> = header_list(req, "X-Forwarded-Host")
+    let n: u64 = std.num.max(fors.len(), std.num.max(protos.len(), hosts.len()))
+    let hops: Vec<Hop> = []
+    for k in 0u64..n {
+        hops.push(Hop { for_: from_right(fors, n, k), proto: from_right(protos, n, k), host: from_right(hosts, n, k) })
+    }
+    hops
+}
+
+/// Entry `k` of `n` in `values` aligned to the right, or `""` when `values` is shorter.
+priv fn from_right(values: Vec<str>, n: u64, k: u64) -> str {
+    let skip: u64 = n - values.len()
+    if k < skip { "" } else { values[k - skip].clone() }
+}
+
+/// The RFC 7239 `Forwarded` entries, one per element.
+priv fn forwarded_hops(req: http.Request) -> Vec<Hop> {
+    let hops: Vec<Hop> = []
+    for element in header_list(req, "Forwarded") {
+        let hop: Hop = Hop { for_: "", proto: "", host: "" }
+        for pair in split_unquoted(element, 59) {
+            let p: std.text.Pair = try { std.text.split_once(pair, "=")? } catch { NotFound {} => continue }
+            let name: str = p.before.trim()
+            let value: str = unquote(p.after.trim())
+            if name.eq_ignore_ascii_case("for") {
+                hop.for_ = value
+            } else if name.eq_ignore_ascii_case("proto") {
+                hop.proto = value
+            } else if name.eq_ignore_ascii_case("host") {
+                hop.host = value
+            }
+        }
+        hops.push(hop)
+    }
+    hops
+}
+
+/// Every value of header `name`, in the order its lines arrived, split at commas outside
+/// quoted strings and trimmed. Proxies may add a line instead of appending to the last one.
+priv fn header_list(req: http.Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rx: [u8] = req.rx.view_of()
+    let end: u64 = req.head.headers.off.to_u64() + req.head.headers.len.to_u64()
+    let from: u64 = req.head.headers.off.to_u64()
+    while from < end {
+        let lines: std.bytes.Span = std.bytes.Span { off: from.to_u32(), len: (end - from).to_u32() }
+        let found: Result<std.bytes.Span, NotFound> = try http.header_in(rx, lines, name)
+        let .Ok(span) = found else { break }
+        let v_off: u64 = span.off.to_u64()
+        let v_end: u64 = v_off + span.len.to_u64()
+        // A value that isn't UTF-8 can't hold an address; skip it.
+        let text: Result<str, std.Malformed> = try http.text(rx, v_off, v_end)
+        if text is .Ok(value) {
+            for part in split_unquoted(value, 44) {
+                let t: str = part.trim()
+                if !t.is_empty() { out.push(t) }
+            }
+        }
+        // Past this value, the rest of its line is only the line break.
+        from = if v_end > from { v_end } else { from + 1 }
+    }
+    out
+}
+
+/// `s` split at byte `sep` where it isn't inside a quoted string.
+priv fn split_unquoted(s: str, sep: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let quoted: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if quoted && b == 92 {
+            i += 2
+            continue
+        }
+        if b == 34 {
+            quoted = !quoted
+        } else if b == sep && !quoted {
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(s[start..].clone())
+    parts
+}
+
+/// A token or RFC 9110 quoted string, without its quotes and escapes.
+priv fn unquote(s: str) -> str {
+    if s.len() < 2 || s.byte(0) != 34 || s.byte(s.len() - 1) != 34 { return s.clone() }
+    let out: str = ""
+    let i: u64 = 1
+    while i < s.len() - 1 {
+        if s.byte(i) == 92 && i + 1 < s.len() - 1 { i += 1 }
+        out.push(s[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+/// The canonical address a forwarded `for` value or peer address names: `"192.0.2.1"`,
+/// `"192.0.2.1:4711"`, `"2001:db8::1"` and `"[2001:db8::1]:4711"` all work. `None` for `""`,
+/// `unknown`, obfuscated identifiers (`_hidden`) and anything else that isn't an address.
+priv fn canonical_address(s: str) -> Option<str> {
+    let bare: str = if s.starts_with("[") {
+        let close: u64 = s.find("]") ?? 0
+        if close == 0 { return .None }
+        let rest: view str = s[close + 1..]
+        if !rest.is_empty() && !valid_port_suffix(rest) { return .None }
+        s[1..close].clone()
+    } else if s.count(":") == 1 {
+        let colon: u64 = s.find(":") ?? 0
+        if !valid_port_suffix(s[colon..]) { return .None }
+        s[..colon].clone()
+    } else {
+        s.clone()
+    }
+    match http.parse_ip(bare) {
+        .Some(ip) => .Some(ip_text(ip)),
+        .None => .None,
+    }
+}
+
+/// Whether `s` is `:` followed by one to five digits.
+priv fn valid_port_suffix(s: str) -> bool {
+    if s.len() < 2 || s.len() > 6 || s.byte(0) != 58 { return false }
+    for i in 1u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+priv fn ip_text(ip: http.Ip) -> str {
+    match ip {
+        .V4 { addr } => std.sys.Ipv4Addr.from_bits(addr).text(),
+        .V6 { hi, lo } => std.sys.Ipv6Addr.from_octets(v6_octets(hi, lo)).text(),
+    }
+}
+
+priv fn v6_octets(hi: u64, lo: u64) -> [u8; 16] {
+    let o: [u8; 16] = [0u8; 16]
+    for i in 0u64..8 {
+        o[i] = ((hi >> (56 - 8 * i)) & 255).to_u8()
+        o[8 + i] = ((lo >> (56 - 8 * i)) & 255).to_u8()
+    }
+    o
+}
+
+/// `h` lowercased when it is a valid `Host` value: a DNS name, an IPv4 address or a bracketed
+/// IPv6 address, with an optional port. `None` otherwise, so nothing else reaches a `Location`
+/// header or a host check.
+priv fn valid_host(h: str) -> Option<str> {
+    let lower: str = h.trim().ascii_lower_str()
+    if lower.is_empty() || lower.len() > 255 { return .None }
+    let name: str = if lower.starts_with("[") {
+        let close: u64 = lower.find("]") ?? 0
+        if close == 0 { return .None }
+        let rest: view str = lower[close + 1..]
+        if !rest.is_empty() && !valid_port_suffix(rest) { return .None }
+        if http.parse_ip(lower[1..close].clone()) is .None { return .None }
+        return .Some(lower)
+    } else if lower.count(":") == 1 {
+        let colon: u64 = lower.find(":") ?? 0
+        if !valid_port_suffix(lower[colon..]) { return .None }
+        lower[..colon].clone()
+    } else {
+        lower.clone()
+    }
+    if name.is_empty() || name.starts_with(".") || name.starts_with("-") { return .None }
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95
+        if !ok { return .None }
+    }
+    .Some(lower)
+}
+
+/// `host` without its port: `"api.example.com:8443"` is `"api.example.com"`, `"[::1]:80"` is
+/// `"[::1]"`.
+priv fn host_name(host: str) -> str {
+    if host.starts_with("[") {
+        let close: u64 = host.find("]") ?? (host.len() - 1)
+        return host[..close + 1].clone()
+    }
+    let colon: u64 = host.find(":") ?? host.len()
+    host[..colon].clone()
+}
+
+/// An address or a network of addresses.
+@derive(Copy)
+priv struct Network {
+    ip: http.Ip,
+    prefix: u64,
+}
+
+priv fn parse_networks(options: ForwardedOptions) -> Vec<Network> fails { ConfigError } {
+    let nets: Vec<Network> = []
+    for spec in options.trusted_proxies {
+        let slash: u64 = spec.find("/") ?? spec.len()
+        let addr: str = spec[..slash].clone()
+        let .Some(ip) = http.parse_ip(addr) else {
+            fail ConfigError { message: "trusted proxy '$spec' is not an IP address or network" }
+        }
+        let max: u64 = if ip is .V4 { .. } { 32 } else { 128 }
+        // A prefix length that doesn't parse becomes one too long, which is refused below.
+        let prefix: u64 = if slash == spec.len() {
+            max
+        } else {
+            let parsed: Option<u64> = try std.text.parse_u64(spec[slash + 1..].clone())
+            parsed ?? max + 1
+        }
+        if prefix > max { fail ConfigError { message: "trusted proxy '$spec' has a bad prefix length" } }
+        nets.push(Network { ip, prefix })
+    }
+    nets
+}
+
+/// Whether `address` (canonical, or `""`) is in one of `nets`. An IPv4-mapped IPv6 address
+/// (`::ffff:10.0.0.5`) counts as its IPv4 address.
+priv fn in_networks(nets: Vec<Network>, address: str) -> bool {
+    let .Some(parsed) = http.parse_ip(address) else { return false }
+    let ip: http.Ip = match parsed {
+        .V6 { hi, lo } => if hi == 0 && (lo >> 32) == 0xffff { .V4 { addr: (lo & 0xffff_ffff).to_u32() } } else { parsed },
+        _ => parsed,
+    }
+    for n in nets {
+        if network_contains(n, ip) { return true }
+    }
+    false
+}
+
+priv fn network_contains(n: Network, ip: http.Ip) -> bool {
+    match (n.ip, ip) {
+        (.V4 { addr: a }, .V4 { addr: b }) => {
+            if n.prefix == 0 { return true }
+            let shift: u32 = (32 - n.prefix).to_u32()
+            (a >> shift) == (b >> shift)
+        },
+        (.V6 { hi: ah, lo: al }, .V6 { hi: bh, lo: bl }) => {
+            if n.prefix <= 64 {
+                n.prefix == 0 || (ah >> (64 - n.prefix)) == (bh >> (64 - n.prefix))
+            } else {
+                ah == bh && (n.prefix == 128 || (al >> (128 - n.prefix)) == (bl >> (128 - n.prefix)))
+            }
+        },
+        _ => false,
+    }
+}

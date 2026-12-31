@@ -1,0 +1,54 @@
+@font-face { font-family: "Space Mono"; src: url(fonts/space-mono.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "Space Mono"; src: url(fonts/space-mono-700.woff2) format("woff2"); font-weight: 700; font-display: swap; }
+
+/* A typed memo on a white page in Space Mono, with three teals: borders and rules in the dark one,
+   labels and links in the accent, bullets and selection in the lighter two. Vertical spacing is in
+   whole lines (--lh). The page is old graph paper: faint teal lines every 4mm, darker every 2cm. */
+:root { --band-1: #8cc4ae; --band-2: #2f8f83; --band-3: #1d5560; --accent: #23796f; --lh: 1.6rem; }
+
+* { box-sizing: border-box; }
+html { background-color: #fdfdfa;
+  background-image:
+    linear-gradient(to right, #8cc4ae80 1px, transparent 1px),
+    linear-gradient(to bottom, #8cc4ae80 1px, transparent 1px),
+    linear-gradient(to right, #8cc4ae38 1px, transparent 1px),
+    linear-gradient(to bottom, #8cc4ae38 1px, transparent 1px);
+  background-size: 2cm 2cm, 2cm 2cm, 4mm 4mm, 4mm 4mm; }
+.memohead { background: #fdfdfa; }
+body { margin: 0; color: #111; }
+::selection { background: var(--band-1); color: #111; }
+.page { min-height: 100vh; display: flex; flex-direction: column; font: 16px/var(--lh) "Space Mono", monospace; }
+main, footer { width: min(37rem, calc(100% - 2.5rem)); margin-left: auto; margin-right: auto; }
+main { margin-top: 5rem; margin-bottom: 4rem; }
+h1, h2, h3, p, ul { margin: 0; }
+p { margin-bottom: var(--lh); }
+a { color: var(--accent); text-underline-offset: .2em; }
+a:hover { background: var(--accent); color: #fff; text-decoration: none; }
+
+.memohead { width: 100%; border-collapse: collapse; margin-bottom: var(--lh); }
+.memohead th, .memohead td { border: 2px solid var(--band-3); padding: calc(var(--lh) / 2 - 2px) 1ch; text-align: left; vertical-align: top; }
+.memohead td:first-child { width: 0; white-space: nowrap; color: var(--accent); }
+.memohead h1 { font-size: 1.6em; font-weight: 700; line-height: var(--lh); text-transform: uppercase; }
+h2 { margin: var(--lh) 0 calc(var(--lh) / 2); font-size: .85em; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; color: var(--accent); }
+h3 { margin: var(--lh) 0 calc(var(--lh) / 4); font-size: 1em; font-weight: 700; }
+h2 + h3 { margin-top: 0; }
+.projects li { margin-bottom: calc(var(--lh) / 2); }
+.projects span { color: #555; }
+:target { scroll-margin-top: var(--lh); }
+/* Icons are single-colour SVGs used as masks, so they take the text colour they sit in. */
+.icon { display: inline-block; flex: none; width: 1em; height: 1em; margin-right: 1ch; vertical-align: -.15em; background: var(--accent);
+  -webkit-mask: var(--icon) center / contain no-repeat; mask: var(--icon) center / contain no-repeat; }
+.iconlist { display: flex; flex-wrap: wrap; gap: 1ch; list-style: none; padding: 0; }
+.iconlist a { display: block; padding: .5rem; line-height: 0; }
+.iconlist .icon { width: 1.5rem; height: 1.5rem; margin: 0; background: currentColor; }
+hr { height: 6px; margin: var(--lh) 0; border: 0; border-top: 2px solid var(--band-3); border-bottom: 2px solid var(--band-3); }
+.squares { list-style: square; padding-left: 2ch; }
+.squares li::marker { color: var(--band-2); }
+.squares .key { display: inline-block; width: 11ch; }
+
+footer { margin-top: auto; padding: 0 0 2rem; font-size: .8em; color: #6e6e6e; }
+footer a { color: inherit; }
+
+@media (max-width: 600px) {
+  main { margin-top: 3rem; }
+}

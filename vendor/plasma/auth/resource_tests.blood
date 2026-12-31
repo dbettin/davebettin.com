@@ -1,0 +1,39 @@
+namespace plasma.auth
+
+test "protected resource metadata lives under the resource path" {
+    let pr: ProtectedResource = ProtectedResource { resource: "https://api.example.com/mcp", authorization_servers: ["https://auth.example.com"], scopes_supported: ["read", "write"] }
+    assert metadata_path(pr) == "/.well-known/oauth-protected-resource/mcp"
+    assert metadata_url(pr) == "https://api.example.com/.well-known/oauth-protected-resource/mcp"
+    provide { Authenticator.None } {
+        assert resource_metadata(pr) == r#"{"resource":"https://api.example.com/mcp","authorization_servers":["https://auth.example.com"],"scopes_supported":["read","write"],"bearer_methods_supported":["header"]}"#
+    }
+    let root: ProtectedResource = ProtectedResource { resource: "https://api.example.com/", authorization_servers: [] }
+    assert metadata_path(root) == "/.well-known/oauth-protected-resource"
+    let nested: ProtectedResource = ProtectedResource { resource: "http://127.0.0.1:8080/v1/mcp/?x=1#f", authorization_servers: [] }
+    assert metadata_url(nested) == "http://127.0.0.1:8080/.well-known/oauth-protected-resource/v1/mcp"
+}
+
+test "a challenge quotes its parameters and names the required scopes" {
+    let pr: ProtectedResource = ProtectedResource { resource: "https://api.example.com/mcp", authorization_servers: [], required_scopes: ["a", "b"] }
+    let res: http.Response = bearer_challenge(403, "insufficient_scope", "say \"hi\"\n", pr)
+    assert res.header("WWW-Authenticate") == .Some(r#"Bearer error="insufficient_scope", error_description="say \"hi\" ", scope="a b", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp""#)
+}
+
+test "metadata without authorization servers lists the issuers of the bearer schemes it accepts" {
+    let a: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str("unit-test-secret-of-at-least-32-bytes"))?
+    let b: jwt.VerifyingKey = jwt.VerifyingKey.hs256(std.bytes.of_str("another-unit-test-secret-32-bytes-long"))?
+    provide {
+        std.sys.Clock.Fixed,
+        Authenticator.JwtBearer(move a, JwtBearerOptions { scheme: "Entra", issuer: "https://login.microsoftonline.com/t/v2.0", audience: "api" }),
+        Authenticator.AlsoApiKeys(ApiKeyOptions {}),
+        Authenticator.AlsoJwtBearer(move b, JwtBearerOptions { scheme: "Local", issuer: "https://login.example.com", audience: "api" }),
+    } {
+        let every: ProtectedResource = ProtectedResource { resource: "https://api.example.com/mcp" }
+        assert authorization_servers(every) == ["https://login.example.com", "https://login.microsoftonline.com/t/v2.0"]
+        let entra: ProtectedResource = ProtectedResource { resource: "https://api.example.com/mcp", schemes: ["Entra", "ApiKey"] }
+        assert resource_metadata(entra) == r#"{"resource":"https://api.example.com/mcp","authorization_servers":["https://login.microsoftonline.com/t/v2.0"],"bearer_methods_supported":["header"]}"#
+        // Servers the app lists stay as they are.
+        let listed: ProtectedResource = ProtectedResource { resource: "https://api.example.com/mcp", authorization_servers: ["https://auth.example.com"], schemes: ["Entra"] }
+        assert authorization_servers(listed) == ["https://auth.example.com"]
+    }
+}

@@ -1,0 +1,94 @@
+namespace plasma.results
+
+@derive(http.Api)
+pub service ProblemTest {
+    @http.get(path: "/todos/{id}", public: true)
+    fn get(id: u64) -> str fails { NotFound }
+
+    @http.get(path: "/invalid", public: true)
+    fn invalid() -> http.Response
+
+    @http.get(path: "/page", public: true)
+    fn page() -> http.Response
+
+    @http.get(path: "/busy", public: true)
+    fn busy() -> http.Response
+
+    @http.get(path: "/secured", public: true)
+    fn secured() -> str
+}
+
+priv layer ProblemTestLive: ProblemTest {
+    fn get(id: u64) -> str fails { NotFound } {
+        if id == 1 { return "one" }
+        fail NotFound {}
+    }
+    fn invalid() -> http.Response {
+        http.Response.text(400, "{\"title\":\"One or more validation errors occurred.\",\"status\":400,\"errors\":{\"title\":[\"The title field is required.\"]}}").with_content_type("application/problem+json")
+    }
+    fn page() -> http.Response { http.Response.text(500, "<h1>oops</h1>").with_content_type("text/html") }
+    fn busy() -> http.Response { http.Response.text(503, "busy").with_header("Retry-After", "5") }
+    fn secured() -> str { "never" }
+}
+
+/// Refuses `/secured` from the head, as `plasma.authz.Authorize` does.
+priv layer Challenge: http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if std.bytes.eq(req.path(), b"/secured") { return http.ExchangeHeadVerdict.Reply(unauthorized("Bearer")) }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+priv layer Region: ProblemExtensions {
+    fn extensions(_meta: http.RequestMeta, _req: http.Request, status: u16) -> Vec<(str, str)> {
+        [("region", "\"eu-west-1\""), ("broken", "{not json"), ("instance", "\"/elsewhere\""), ("retryable", if status >= 500 { "true" } else { "false" })]
+    }
+}
+
+priv const TRACE: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+priv fn body(srv: http.TestServer, req: http.TestReq) -> str needs { http.Exchange } {
+    let res: http.TestRes = srv.call(req)
+    "${res.status} ${res.content_type() ?? "-"} ${res.body_text() ?? "?"}"
+}
+
+test "every error answer becomes a problem with its instance, trace and the app's extensions" {
+    provide { Region, ProblemTestLive, ProblemTest.Http.App, http.Exchange.FromApp, Challenge, Problems(ProblemOptions {}) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert body(srv, http.TestReq.get("/todos/2?x=1").header("traceparent", TRACE)) == "404 application/problem+json {\"title\":\"Not Found\",\"status\":404,\"instance\":\"/todos/2\",\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"region\":\"eu-west-1\",\"retryable\":false}"
+        // A validation problem keeps its errors.
+        assert body(srv, http.TestReq.get("/invalid")) == "400 application/problem+json {\"title\":\"One or more validation errors occurred.\",\"status\":400,\"errors\":{\"title\":[\"The title field is required.\"]},\"instance\":\"/invalid\",\"region\":\"eu-west-1\",\"retryable\":false}"
+        // Plain-text answers become problems and keep their headers; HTML stays as it is.
+        let busy: http.TestRes = srv.call(http.TestReq.get("/busy"))
+        assert busy.header("Retry-After") == .Some("5")
+        assert busy.body_text()? == "{\"title\":\"Service Unavailable\",\"status\":503,\"instance\":\"/busy\",\"region\":\"eu-west-1\",\"retryable\":true}"
+        assert body(srv, http.TestReq.get("/page")) == "500 text/html <h1>oops</h1>"
+        // The router's own answers and head refusals are shaped too.
+        assert body(srv, http.TestReq.get("/nowhere")).starts_with("404 application/problem+json {\"title\":\"Not Found\",\"status\":404,\"instance\":\"/nowhere\"")
+        let wrong: http.TestRes = srv.call(http.TestReq.post("/todos/1"))
+        assert wrong.status == 405 && wrong.header("Allow") is .Some(_)
+        assert wrong.content_type() == .Some("application/problem+json")
+        let challenged: http.TestRes = srv.call(http.TestReq.get("/secured"))
+        assert challenged.header("WWW-Authenticate") == .Some("Bearer")
+        assert challenged.body_text()?.contains("\"instance\":\"/secured\"")
+        // Successes pass through untouched.
+        assert body(srv, http.TestReq.get("/todos/1")) == "200 text/plain one"
+    }
+}
+
+test "status code pages and members can be turned off" {
+    let options: ProblemOptions = ProblemOptions { replace_plain: false, trace_id: false, instance: false }
+    provide { ProblemExtensions.None, ProblemTestLive, ProblemTest.Http.App, http.Exchange.FromApp, Problems(options) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert body(srv, http.TestReq.get("/busy")) == "503 text/plain busy"
+        assert body(srv, http.TestReq.get("/todos/2").header("traceparent", TRACE)) == "404 application/problem+json {\"title\":\"Not Found\",\"status\":404}"
+    }
+}
+
+test "members are added only to JSON objects, and only once" {
+    assert with_members("{}", [("a", "1")]) == "{\"a\":1}"
+    assert with_members(" {\"a\":0} ", [("a", "1"), ("b", "[2]"), ("b", "3")]) == "{\"a\":0,\"b\":[2]}"
+    assert with_members("[1]", [("a", "1")]) == "[1]"
+    assert with_members("not json", [("a", "1")]) == "not json"
+}

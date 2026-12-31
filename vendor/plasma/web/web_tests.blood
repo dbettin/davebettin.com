@@ -1,0 +1,149 @@
+namespace plasma.web
+
+@derive(Copy, Eq, Show)
+pub enum WebTestMsg { Bump }
+
+@derive(http.Api)
+pub service WebTest {
+    @http.get(path: "/plain", public: true)
+    fn plain() -> http.Response
+
+    @http.get(path: "/island", public: true)
+    fn island() -> http.Response
+
+    @http.post(path: "/notes", public: true)
+    @http.request(req)
+    fn post_note(req: http.Request) -> http.Response fails { plasma.results.Forbidden }
+
+    @http.get(path: "/assets/*path", public: true)
+    @http.request(req)
+    fn asset(path: str, req: http.Request) -> http.Response
+}
+
+priv layer WebTestLive: WebTest needs { Assets } {
+    fn plain() -> http.Response {
+        let v: web.View<web.NoMsg> = web.View.new<web.NoMsg>()
+        v.p { v => v.text("<hello>") }
+        render(web.Head.new("Plain"), v)
+    }
+    fn island() -> http.Response {
+        let v: web.View<web.NoMsg> = web.View.new<web.NoMsg>()
+        v.island<web.NoMsg, WebTestMsg>(
+            web.IslandSpec { name: "bump", src: "/assets/bump.wasm", state: "3" },
+            { iv => iv.button { b => b.on_click(WebTestMsg.Bump); b.text("3") } },
+        )
+        render(web.Head.new("Island"), v)
+    }
+    fn post_note(req: http.Request) -> http.Response fails { plasma.results.Forbidden } {
+        check_same_origin(req, "https://notes.example")?
+        redirect("/")
+    }
+    fn asset(path: str, req: http.Request) -> http.Response { Assets.respond(path, req) }
+}
+
+test "a page without client behaviour is escaped HTML with no script and its own CSP, kept under SecurityHeaders" {
+    let policy: plasma.harden.HeaderPolicy = plasma.harden.HeaderPolicy {}
+    provide { Assets.None, WebTestLive, WebTest.Http.App, http.Exchange.FromApp, plasma.harden.SecurityHeaders(policy) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let res: http.TestRes = srv.get("/plain")
+        assert res.status == 200 && res.content_type() == .Some("text/html; charset=utf-8")
+        let body: str = res.body_text()?
+        assert body.starts_with("<!doctype html>") && body.contains("<title>Plain</title>")
+        assert body.contains("&lt;hello&gt;") && !body.contains("<hello>")
+        assert !body.contains("<script")
+        let csp: str = (res.header("Content-Security-Policy") ?? "").to_owned()
+        assert csp.contains("script-src 'self' 'wasm-unsafe-eval'") && csp.contains("frame-ancestors 'none'")
+        // Browsers post forms with `Origin: null` under the API's `no-referrer`.
+        assert res.header("Referrer-Policy") == .Some("same-origin")
+        // The API's other defaults still apply to pages.
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "a page with an island loads blood-dom.js from the assets route and renders the island for resuming" {
+    provide { Assets.None, WebTestLive, WebTest.Http.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let body: str = srv.get("/island").body_text()?
+        assert body.contains("<script type=\"module\" src=\"/assets/blood-dom.js\"></script>")
+        assert body.contains("data-bw-island=\"bump\"") && body.contains("data-bw-src=\"/assets/bump.wasm\"")
+        assert body.contains("data-bw-state=\"3\"") && body.contains("data-b=")
+        // The CSP allows no inline script, so the page has none.
+        assert !body.contains("<script>") && !body.contains("<script nonce")
+    }
+}
+
+test "a page with a nonce keeps blood-web's inline scripts and allows exactly that nonce" {
+    let head: web.Head = web.Head { title: "Nonce", nonce: "r4nd0m" }
+    let v: web.View<web.NoMsg> = web.View.new<web.NoMsg>()
+    v.island<web.NoMsg, WebTestMsg>(web.IslandSpec { name: "bump", src: "/assets/bump.wasm" }, { iv => iv.text("0") })
+    let res: http.Response = render(move head, v)
+    let body: str = res.body.as_bytes().to_str()?
+    assert body.contains("<script nonce=\"r4nd0m\">window.__bw_q=[]")
+    assert (res.header("Content-Security-Policy") ?? "").contains("script-src 'self' 'wasm-unsafe-eval' 'nonce-r4nd0m';")
+}
+
+test "check_same_origin admits same-site form posts and refuses cross-site and headerless ones" {
+    provide { Assets.None, WebTestLive, WebTest.Http.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let ok: http.TestRes = srv.call(http.TestReq.post("/notes").header("Sec-Fetch-Site", "same-origin").header("Origin", "https://notes.example").body_text("text=hi"))
+        assert ok.status == 303 && ok.header("Location") == .Some("/")
+        // Typed into the address bar or bookmarked: no Origin to compare.
+        assert srv.call(http.TestReq.post("/notes").header("Sec-Fetch-Site", "none")).status == 303
+        // A browser that predates Sec-Fetch-Site: the Origin decides.
+        assert srv.call(http.TestReq.post("/notes").header("Origin", "https://notes.example/")).status == 303
+        assert srv.call(http.TestReq.post("/notes").header("Origin", "https://evil.example")).status == 403
+        assert srv.call(http.TestReq.post("/notes").header("Sec-Fetch-Site", "cross-site").header("Origin", "https://notes.example")).status == 403
+        assert srv.call(http.TestReq.post("/notes").header("Sec-Fetch-Site", "same-site").header("Origin", "https://a.notes.example")).status == 403
+        assert srv.call(http.TestReq.post("/notes").header("Sec-Fetch-Site", "same-origin").header("Origin", "https://evil.example")).status == 403
+        assert srv.call(http.TestReq.post("/notes").body_text("text=hi")).status == 403
+    }
+}
+
+test "Assets.Dir serves files with their type and ETag, caches hashed names, and answers 304 and 404" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/islands")?
+        std.sys.write_text("/site/app.3f2a9c1b04de.css", "body{}")?
+        std.sys.write_text("/site/blood-dom.js", "export{}")?
+        std.sys.Fs.write("/site/islands/bump.wasm", [0u8, 97u8, 115u8, 109u8])?
+        std.sys.write_text("/site/.env", "SECRET=1")?
+        // Not twelve hex digits, so not a content hash.
+        std.sys.write_text("/site/app.notahash1234.css", "x")?
+        provide { Assets.Dir("/site"), WebTestLive, WebTest.Http.App, http.Exchange.FromApp } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let css: http.TestRes = srv.get("/assets/app.3f2a9c1b04de.css")
+            assert css.status == 200 && css.body_text()? == "body{}" && css.content_type() == .Some("text/css; charset=utf-8")
+            assert css.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+            assert srv.get("/assets/app.notahash1234.css").header("Cache-Control") == .Some("no-cache")
+
+            let js: http.TestRes = srv.get("/assets/blood-dom.js")
+            assert js.content_type() == .Some("text/javascript; charset=utf-8") && js.header("Cache-Control") == .Some("no-cache")
+            let tag: str = (js.header("ETag") ?? "").to_owned()
+            assert tag.starts_with("\"") && tag.len() == 18
+            for match_header in [tag.clone(), "W/$tag", "\"other\", $tag", "*"] {
+                let again: http.TestRes = srv.call(http.TestReq.get("/assets/blood-dom.js").header("If-None-Match", match_header))
+                assert again.status == 304 && again.body_text()? == "" && again.header("ETag") == .Some(tag.clone())
+            }
+            assert srv.call(http.TestReq.get("/assets/blood-dom.js").header("If-None-Match", "\"other\"")).status == 200
+
+            let wasm: http.TestRes = srv.get("/assets/islands/bump.wasm")
+            assert wasm.status == 200 && wasm.content_type() == .Some("application/wasm") && wasm.body.len() == 4
+
+            for missing in ["/assets/.env", "/assets/nope.js", "/assets/islands", "/assets/islands/../blood-dom.js", "/assets/%2e%2e/site/blood-dom.js"] {
+                assert srv.get(missing).status == 404
+            }
+        }
+    }
+}
+
+test "Assets.Dir fails to start when its folder can't be read, and Assets.None serves nothing" {
+    provide { std.sys.MemFs } {
+        let started: Result<str, std.sys.IoError> = try {
+            provide { Assets.Dir("/missing") } { "started" }
+        }
+        assert started.is_err()
+    }
+    provide { Assets.None, WebTestLive, WebTest.Http.App, http.Exchange.FromApp } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.get("/assets/blood-dom.js").status == 404
+    }
+}

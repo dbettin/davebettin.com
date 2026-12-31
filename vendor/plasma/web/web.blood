@@ -1,0 +1,164 @@
+/// Web pages for a plasma app, built with blood-web (`web`): what ASP.NET Core's Razor Pages,
+/// static files and antiforgery are to its minimal APIs.
+///
+/// blood-web renders a `web.View` to HTML on the server and hydrates its WASM islands in the
+/// browser, but it has no server of its own. A page is an operation of an ordinary
+/// `@derive(http.Api)` service that returns [[page]] or [[render]], so pages share routing,
+/// authentication, authorization and middleware with the API next to them. [[Assets]] serves
+/// what the browser loads afterwards: `blood-dom.js`, island modules and stylesheets.
+namespace plasma.web
+
+/// Where [[render]] tells pages to load blood-dom.js from: an `Assets` route at `/assets/*path`.
+pub const RUNTIME_SRC: str = "/assets/blood-dom.js"
+
+/// A `200` HTML answer with `doc`. It sets two headers itself, which
+/// `plasma.harden.SecurityHeaders` then leaves alone because its defaults suit a JSON API:
+///
+/// - `Content-Security-Policy` loads scripts, styles and islands from this origin only. Inline
+///   scripts run only with `doc.head.nonce`, so without one the page is rendered in blood-web's
+///   `strict_csp` mode, which writes none: blood-dom.js then queues clicks on islands that
+///   haven't loaded itself.
+/// - `Referrer-Policy: same-origin`. Under `no-referrer` a browser posts this page's forms with
+///   `Origin: null`, which [[check_same_origin]] refuses.
+///
+/// Replace either with `.with_header(name, value)`.
+pub fn page(move doc: web.Document) -> http.Response {
+    if doc.head.nonce.is_empty() { doc.head.strict_csp = true }
+    http.Response.text(200, doc.render())
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", page_policy(doc.head.nonce))
+        .with_header("Referrer-Policy", "same-origin")
+}
+
+/// [[page]] for `v` with `head`, loading blood-dom.js from [[RUNTIME_SRC]] when `v` needs it.
+/// A page with no client behaviour gets no `<script>` at all.
+pub fn render<Msg>(move head: web.Head, v: web.View<Msg>) -> http.Response {
+    let doc: web.Document = web.Document.from_view(move head, v)
+    doc.runtime_src = RUNTIME_SRC
+    page(doc)
+}
+
+/// A `303 See Other` to `location`: answer a form post with it so that reloading the next page
+/// doesn't post the form again.
+pub fn redirect(location: str) -> http.Response {
+    http.Response.status(303).with_header("Location", location)
+}
+
+/// Refuses with `403` a form post that another site's page made the browser send. Browsers say
+/// where a request came from in `Sec-Fetch-Site`, and older ones in `Origin`, which must then be
+/// `origin`, this site's own origin such as `https://example.com`. A request with neither
+/// header is refused, because only a non-browser client omits both, and it gains nothing from
+/// a form. This replaces antiforgery tokens: there is no token to render or keep.
+pub fn check_same_origin(req: http.Request, origin: str) -> () fails { plasma.results.Forbidden } {
+    let from: str = req.header("Origin") ?? ""
+    let site: str = req.header("Sec-Fetch-Site") ?? ""
+    if !web.check_csrf(from, site, origin) { fail plasma.results.Forbidden {} }
+}
+
+/// Files the browser loads after a page: blood-dom.js, island `.wasm` modules, stylesheets,
+/// images, or a whole `web_build` output. Serve them from a catch-all route:
+///
+/// ```blood
+/// @http.get(path: "/assets/*path", public: true)
+/// @http.request(req)
+/// fn asset(path: str, req: http.Request) -> http.Response
+/// // ...
+/// fn asset(path: str, req: http.Request) -> http.Response { plasma.web.Assets.respond(path, req) }
+/// ```
+pub shareable service Assets default Assets.None {
+    /// The file at `path`, relative to where the assets are mounted, with its content type and a
+    /// strong `ETag`. Names with a content hash, such as `app.3f2a9c1b04de.css` from `web_build`,
+    /// may be cached for a year; others are revalidated each time and answer `304` when
+    /// `If-None-Match` matches. `404` for anything else, including `..` and other unsafe paths.
+    fn respond(path: str, req: http.Request) -> http.Response
+}
+
+/// No assets: every path is `404`.
+pub layer Assets.None: Assets {
+    fn respond(path: str, req: http.Request) -> http.Response { http.Response.status(404) }
+}
+
+/// The files under `dir` and its subfolders, read once when the layer is provided, so serving
+/// them reads no files. Hidden files and symbolic links are left out. Fails when `dir` can't be
+/// read.
+pub layer Assets.Dir(dir: str): Assets needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Map<str, Asset> = load_files(dir)?
+
+    fn respond(path: str, req: http.Request) -> http.Response {
+        let .Some(file) = files.get_view(path) else { return http.Response.status(404) }
+        answer(file, req.header("If-None-Match"))
+    }
+}
+
+priv struct Asset {
+    bytes: Vec<u8>,
+    content_type: str,
+    etag: str,
+    immutable: bool,
+}
+
+priv fn answer(file: Asset, if_none_match: Option<str>) -> http.Response {
+    let caching: str = if file.immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
+    let res: http.Response = if if_none_match is .Some(tags) && etag_matches(tags, file.etag) {
+        http.Response.empty(304)
+    } else {
+        http.Response.bytes(200, file.bytes.clone()).with_content_type(file.content_type)
+    }
+    res.with_header("ETag", file.etag).with_header("Cache-Control", caching)
+}
+
+/// Whether `If-None-Match` names `etag`: `*`, or a comma-separated list that holds it, weak or
+/// strong (RFC 9110 §13.1.2 compares weakly).
+priv fn etag_matches(header: str, etag: str) -> bool {
+    for raw in header.split(",") {
+        let tag: str = raw.trim()
+        if tag == "*" || tag == etag || (tag.starts_with("W/") && tag[2..] == etag) { return true }
+    }
+    false
+}
+
+priv fn load_files(dir: str) -> Map<str, Asset> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Map<str, Asset> = Map.new<str, Asset>()
+    load_dir(dir, "", mut files)?
+    files
+}
+
+priv fn load_dir(dir: str, prefix: str, mut files: Map<str, Asset>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.hidden || entry.name.starts_with(".") { continue }
+        let rel: str = if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+        let full: str = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => load_dir(full, rel, mut files)?,
+            .File => {
+                let bytes: Vec<u8> = std.sys.Fs.read(full)?
+                let asset: Asset = Asset {
+                    content_type: web.mime_type(rel),
+                    etag: web.etag(bytes.view_of()),
+                    immutable: is_hashed_name(entry.name),
+                    bytes: move bytes,
+                }
+                files.insert(move rel, move asset)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Whether `name` carries a content hash the way `web_build` writes it: `stem.<12 hex>.ext`.
+priv fn is_hashed_name(name: str) -> bool {
+    let parts: Vec<str> = name.split(".")
+    if parts.len() < 3 { return false }
+    let hash: str = parts[parts.len() - 2]
+    if hash.len() != 12 { return false }
+    for i in 0..hash.len() {
+        let b: u8 = hash.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn page_policy(nonce: str) -> str {
+    let scripts: str = if nonce.is_empty() { "'self' 'wasm-unsafe-eval'" } else { "'self' 'wasm-unsafe-eval' 'nonce-$nonce'" }
+    "default-src 'self'; script-src $scripts; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+}

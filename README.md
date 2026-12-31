@@ -1,0 +1,25 @@
+# davebettin.com
+
+Dave Bettin's one-page about site: a typed memo on graph paper, set in Space Mono with a little teal. It is rendered on the server and served by one small binary.
+
+## Run it
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.25 or later and Clang.
+
+```sh
+blood pkg fetch
+blood build about_site.main -o about-site
+./about-site 8000 --assets about_site/static
+```
+
+Then open http://localhost:8000.
+
+## Where things are
+
+- `about_site/site.blood`: the page, including the bio, projects and links.
+- `about_site/static/`: the stylesheet, the Space Mono font (OFL) and the icons. `static/icons/SOURCES.txt` lists where each icon comes from.
+- `vendor/plasma/`: the parts of the plasma web toolkit the site uses.
+
+## Hosting
+
+The site runs on an [exe.dev](https://exe.dev) VM as a systemd service on port 8000, which exe.dev serves over HTTPS.

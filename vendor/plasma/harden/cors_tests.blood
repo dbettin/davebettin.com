@@ -1,0 +1,125 @@
+namespace plasma.harden
+
+@derive(http.Api)
+@http.Api(prefix: "/v1")
+pub service CorsTest {
+    @http.get(path: "/todos", public: true)
+    fn list() -> str
+
+    @http.delete(path: "/todos/{id}", public: true)
+    fn remove(id: u64) -> str
+
+    @http.get(path: "/admin/stats", public: true)
+    fn stats() -> str
+
+    @http.get(path: "/public/ping", public: true)
+    fn ping() -> str
+
+    @http.get(path: "/limited", public: true)
+    fn limited() -> str
+}
+
+priv layer CorsTestLive: CorsTest {
+    fn list() -> str { "todos" }
+    fn remove(id: u64) -> str { "removed $id" }
+    fn stats() -> str { "stats" }
+    fn ping() -> str { "pong" }
+    fn limited() -> str { "never" }
+}
+
+/// Answers `/v1/limited` with `429` from the head, as `RateLimit` does.
+priv layer Throttle: http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if std.bytes.eq(req.path(), b"/v1/limited") {
+            return http.ExchangeHeadVerdict.Reply(http.Response.status_problem(429).with_header("Retry-After", "30"))
+        }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+priv const APP: str = "https://app.example.com"
+
+priv fn cors_options() -> CorsOptions {
+    CorsOptions {
+        policies: [
+            CorsPolicy {
+                name: "app",
+                config: http.CorsConfig { allow_origins: [APP], allow_headers: "Authorization, Content-Type", allow_credentials: true },
+                expose_headers: ["Retry-After", "Location"],
+            },
+            CorsPolicy { name: "open", config: http.CorsConfig { allow_origins: ["*"], allow_methods: "GET" } },
+        ],
+        rules: [cors_group("/v1/public", "open"), no_cors("stats")],
+        default: "app",
+    }
+}
+
+/// `Access-Control-Allow-Origin`, `-Expose-Headers` and `-Allow-Methods` of `res`.
+priv fn cors_heads(res: http.TestRes) -> str {
+    "${res.status} ${res.header("Access-Control-Allow-Origin") ?? "-"} | ${res.header("Access-Control-Expose-Headers") ?? "-"} | ${res.header("Access-Control-Allow-Methods") ?? "-"}"
+}
+
+priv fn preflight(path: str, method: str, origin: str) -> http.TestReq {
+    http.TestReq.options(path).header("Origin", origin).header("Access-Control-Request-Method", method)
+}
+
+test "each endpoint answers with its own policy, and scripts can read the exposed headers" {
+    provide { CorsTestLive, CorsTest.Http.App, http.Exchange.FromApp, Throttle, CorsPolicies(CorsTest.Http.contract(), cors_options()) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert cors_heads(srv.call(http.TestReq.get("/v1/todos").header("Origin", APP))) == "200 https://app.example.com | Retry-After, Location | -"
+        // Another origin gets nothing it could use, exposed headers included.
+        assert cors_heads(srv.call(http.TestReq.get("/v1/todos").header("Origin", "https://evil.example"))) == "200 - | - | -"
+        // A refusal from the head carries CORS headers, so the script can read Retry-After.
+        let throttled: http.TestRes = srv.call(http.TestReq.get("/v1/limited").header("Origin", APP))
+        assert cors_heads(throttled) == "429 https://app.example.com | Retry-After, Location | -"
+        assert throttled.header("Retry-After") == .Some("30")
+        // CORS is off for one operation, and a group has a policy of its own.
+        assert cors_heads(srv.call(http.TestReq.get("/v1/admin/stats").header("Origin", APP))) == "200 - | - | -"
+        assert cors_heads(srv.call(http.TestReq.get("/v1/public/ping").header("Origin", "https://anyone.example"))) == "200 * | - | -"
+        // Paths with no endpoint fall back to the default policy.
+        assert cors_heads(srv.call(http.TestReq.get("/v1/nowhere").header("Origin", APP))) == "404 https://app.example.com | Retry-After, Location | -"
+    }
+}
+
+test "a preflight gets the policy of the endpoint it asks about" {
+    provide { CorsTestLive, CorsTest.Http.App, http.Exchange.FromApp, CorsPolicies(CorsTest.Http.contract(), cors_options()) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let delete: http.TestRes = srv.call(preflight("/v1/todos/42", "DELETE", APP))
+        assert cors_heads(delete) == "204 https://app.example.com | - | GET, POST, PUT, PATCH, DELETE, OPTIONS"
+        assert delete.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert delete.header("Access-Control-Allow-Headers") == .Some("Authorization, Content-Type")
+        assert cors_heads(srv.call(preflight("/v1/public/ping", "GET", "https://anyone.example"))) == "204 * | - | GET"
+        // The endpoint without CORS: the browser gets no permission and won't send the request.
+        assert cors_heads(srv.call(preflight("/v1/admin/stats", "GET", APP))) == "204 - | - | -"
+        // A path segment the pattern doesn't have is a different endpoint: the default applies.
+        assert cors_heads(srv.call(preflight("/v1/public/ping/x", "GET", "https://anyone.example"))) == "204 - | - | -"
+    }
+}
+
+test "pattern matching follows segments" {
+    assert pattern_matches("/v1/todos/{id}", "/v1/todos/42")
+    assert !pattern_matches("/v1/todos/{id}", "/v1/todos/")
+    assert !pattern_matches("/v1/todos/{id}", "/v1/todos/42/x")
+    assert !pattern_matches("/v1/todos", "/v1/todos/42")
+    assert pattern_matches("/files/{*rest}", "/files/a/b/c")
+    assert !pattern_matches("/files/{*rest}", "/other/a")
+}
+
+test "a rule or policy that doesn't exist, or a bad exposed header, refuses to start" {
+    let app: CorsPolicy = CorsPolicy { name: "app", config: http.CorsConfig { allow_origins: [APP] } }
+    let bad: Vec<CorsOptions> = [
+        CorsOptions { policies: [app.clone()], default: "missing" },
+        CorsOptions { policies: [app.clone(), app.clone()] },
+        CorsOptions { policies: [app.clone()], rules: [cors("nope", "app")] },
+        CorsOptions { policies: [app.clone()], rules: [cors("list", "missing")] },
+        CorsOptions { policies: [app.clone()], rules: [cors_group("/v2", "app")] },
+        CorsOptions { policies: [CorsPolicy { name: "x", config: http.CorsConfig {}, expose_headers: ["Retry-After, Location"] }] },
+    ]
+    for options in bad {
+        let started: Result<str, ConfigError> = try {
+            provide { CorsTestLive, CorsTest.Http.App, http.Exchange.FromApp, CorsPolicies(CorsTest.Http.contract(), options) } { "started" }
+        }
+        assert started.is_err()
+    }
+}

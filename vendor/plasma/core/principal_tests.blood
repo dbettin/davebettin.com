@@ -1,0 +1,26 @@
+namespace plasma.core
+
+test "a principal's id tells apart schemes, issuers and subjects, even with separator characters" {
+    let key: Principal = Principal { subject: "ada", scheme: "ApiKey" }
+    let token: Principal = Principal { subject: "ada", scheme: "Bearer", issuer: "https://login.example.com" }
+    let other_issuer: Principal = Principal { subject: "ada", scheme: "Bearer", issuer: "https://evil.example.com" }
+    assert token.id() == r#"["Bearer","https://login.example.com","ada"]"#
+    assert key.id() != token.id()
+    assert token.id() != other_issuer.id()
+    // A naive "scheme:issuer:subject" join would make these two the same.
+    let a: Principal = Principal { subject: "c", scheme: "Bearer", issuer: "a:b" }
+    let b: Principal = Principal { subject: "b:c", scheme: "Bearer", issuer: "a" }
+    assert a.id() != b.id()
+    // Roles, scopes and claims don't change who the caller is.
+    let richer: Principal = Principal { subject: "ada", scheme: "Bearer", issuer: "https://login.example.com", roles: ["admin"], claims: [("tenant", "acme")] }
+    assert richer.id() == token.id()
+}
+
+test "a principal survives a JSON round trip, issuer and claims included" {
+    let p: Principal = Principal { subject: "ada", scheme: "Bearer", issuer: "https://login.example.com", roles: ["admin"], scopes: ["read"], claims: [("tenant_id", "42"), ("email_verified", "true")] }
+    let back: Principal = std.json.decode<Principal>(std.json.encode(p))?
+    assert back == p
+    // Fields with defaults may be left out.
+    let short: Principal = std.json.decode<Principal>(r#"{"subject":"bo","scheme":"ApiKey"}"#)?
+    assert short == Principal { subject: "bo", scheme: "ApiKey" }
+}

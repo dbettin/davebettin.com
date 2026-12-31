@@ -1,0 +1,130 @@
+namespace plasma.harden
+
+priv fn allowed_hosts() -> Vec<str> { ["API.example.com", "*.example.org", "[::1]"] }
+
+test "AllowedHosts answers 400 for other hosts, routed or not, ignoring case and port" {
+    let hosts: Vec<str> = allowed_hosts()
+    provide { Peer.Unknown, ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, AllowedHosts(hosts) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        for ok in ["api.example.com", "Api.Example.COM:8443", "a.example.org", "b.a.example.org:80", "[::1]:8080"] {
+            let res: http.TestRes = srv.call(http.TestReq.get("/v1/ping").host(ok))
+            assert res.status == 200 && res.body_text()? == "pong"
+        }
+        for bad in ["evil.example", "example.org", "api.example.com.evil.example", "xexample.org", "[::2]", "127.0.0.1"] {
+            let res: http.TestRes = srv.call(http.TestReq.get("/v1/ping").host(bad))
+            assert res.status == 400 && res.content_type() == .Some("application/problem+json")
+        }
+        // The check runs before routing, so a scan for paths on a wrong host learns nothing.
+        assert srv.call(http.TestReq.get("/nope").host("evil.example")).status == 400
+        assert srv.call(http.TestReq.get("/nope").host("api.example.com")).status == 404
+    }
+}
+
+test "AllowedHosts checks the forwarded host only from a trusted proxy with forward_host" {
+    let hosts: Vec<str> = allowed_hosts()
+    let options: ForwardedOptions = ForwardedOptions { trusted_proxies: ["10.0.0.0/8"], forward_host: true }
+    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, AllowedHosts(hosts) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let fwd: http.TestReq = http.TestReq.get("/v1/ping").host("backend:8080").header("X-Forwarded-For", "198.51.100.9").header("X-Forwarded-Host", "api.example.com")
+        assert srv.call(fwd).status == 200
+        let evil: http.TestReq = http.TestReq.get("/v1/ping").host("api.example.com").header("X-Forwarded-For", "198.51.100.9").header("X-Forwarded-Host", "evil.example")
+        assert srv.call(evil).status == 400
+    }
+}
+
+test "AllowedHosts refuses to start with patterns that can't match" {
+    for bad in ["", "*.", "a*.example.com", "api.example.com:443", "exa mple.com", "*.*.example.com"] {
+        let hosts: Vec<str> = [bad.clone()]
+        let started: Result<str, ConfigError> = try {
+            provide { Peer.Unknown, ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, AllowedHosts(hosts) } { "started" }
+        }
+        assert started.is_err()
+    }
+}
+
+test "HttpsRedirection sends plain http to the same host, path and query over https" {
+    provide { Peer.Fixed("203.0.113.7", false), ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, HttpsRedirection(HttpsRedirectOptions {}) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let res: http.TestRes = srv.call(http.TestReq.get("/v1/ping?a=1&b=%2F").host("API.example.com:8080"))
+        assert res.status == 307 && res.header("Location") == .Some("https://api.example.com/v1/ping?a=1&b=%2F")
+        // Unrouted paths redirect too, and the method is kept by 307.
+        let post: http.TestRes = srv.call(http.TestReq.post("/anything").host("[::1]:80").body_text("x"))
+        assert post.status == 307 && post.header("Location") == .Some("https://[::1]/anything")
+        // No valid host, no Location built from it.
+        assert srv.call(http.TestReq.get("/v1/ping").host("a b")).status == 400
+    }
+    let to_8443: HttpsRedirectOptions = HttpsRedirectOptions { status: 308, https_port: 8443 }
+    provide { Peer.Fixed("203.0.113.7", false), ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, HttpsRedirection(to_8443) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let res: http.TestRes = srv.call(http.TestReq.get("/v1/ping").host("api.example.com"))
+        assert res.status == 308 && res.header("Location") == .Some("https://api.example.com:8443/v1/ping")
+    }
+    provide { Peer.Fixed("203.0.113.7", true), ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, HttpsRedirection(HttpsRedirectOptions {}) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(http.TestReq.get("/v1/ping").host("api.example.com")).status == 200
+    }
+    // Switched off, plain http passes through.
+    provide { Peer.Fixed("203.0.113.7", false), ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, HttpsRedirection(HttpsRedirectOptions { enabled: false }) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        assert srv.call(http.TestReq.get("/v1/ping").host("api.example.com")).status == 200
+    }
+}
+
+test "HttpsRedirection trusts X-Forwarded-Proto from the proxy and not from clients" {
+    let options: ForwardedOptions = ForwardedOptions { trusted_proxies: ["10.0.0.0/8"] }
+    provide { Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(options), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, HttpsRedirection(HttpsRedirectOptions {}) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let tls: http.TestReq = http.TestReq.get("/v1/ping").host("api.example.com").header("X-Forwarded-For", "198.51.100.9").header("X-Forwarded-Proto", "https")
+        assert srv.call(tls).status == 200
+        let plain: http.TestReq = http.TestReq.get("/v1/ping").host("api.example.com").header("X-Forwarded-For", "198.51.100.9").header("X-Forwarded-Proto", "http")
+        assert srv.call(plain).status == 307
+    }
+    let options2: ForwardedOptions = ForwardedOptions { trusted_proxies: ["10.0.0.0/8"] }
+    provide { Peer.Fixed("198.51.100.9", false), ClientInfo.Forwarded(options2), EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, HttpsRedirection(HttpsRedirectOptions {}) } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let spoofed: http.TestReq = http.TestReq.get("/v1/ping").host("api.example.com").header("X-Forwarded-Proto", "https")
+        assert srv.call(spoofed).status == 307
+    }
+}
+
+test "HttpsRedirection refuses statuses that aren't redirects" {
+    for status in [200u16, 303u16, 404u16] {
+        let options: HttpsRedirectOptions = HttpsRedirectOptions { status }
+        let started: Result<str, ConfigError> = try {
+            provide { Peer.Unknown, ClientInfo.Direct, EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp, HttpsRedirection(options) } { "started" }
+        }
+        assert started.is_err()
+    }
+}
+
+test "the documented order: host check, then redirect, then CORS around rate limits" {
+    let fwd: ForwardedOptions = ForwardedOptions { trusted_proxies: ["10.0.0.0/8"] }
+    let limits: RateLimitOptions = RateLimitOptions {
+        policies: [RateLimitPolicy { name: "per-client", permits: 1, window_ms: 60_000 }],
+        global: "per-client",
+    }
+    let origins: http.CorsConfig = http.CorsConfig { allow_origins: ["https://app.example.com"] }
+    let hosts: Vec<str> = allowed_hosts()
+    provide {
+        std.sys.Clock.Fixed, plasma.auth.Authenticator.None,
+        Peer.Fixed("10.1.2.3", false), ClientInfo.Forwarded(fwd),
+        EdgeTestLive, EdgeTest.Http.App, http.Exchange.FromApp,
+        RateLimitStore.Memory(limits), RateLimit(EdgeTest.Http.contract(), limits), Cors(origins),
+        HttpsRedirection(HttpsRedirectOptions {}), AllowedHosts(hosts), SecurityHeaders(HeaderPolicy {}),
+    } {
+        let srv: http.TestServer = http.TestServer.new()?
+        let tls: http.TestReq = http.TestReq.get("/v1/ping").host("api.example.com").header("X-Forwarded-For", "198.51.100.9").header("X-Forwarded-Proto", "https").header("Origin", "https://app.example.com")
+        // A wrong host is refused before it can be redirected to, and nothing is counted.
+        let wrong: http.TestRes = srv.call(http.TestReq.get("/v1/ping").host("evil.example").header("X-Forwarded-For", "198.51.100.9"))
+        assert wrong.status == 400 && wrong.header("X-Content-Type-Options") == .Some("nosniff")
+        // Plain http on an allowed host is redirected, and not counted either.
+        let plain: http.TestRes = srv.call(http.TestReq.get("/v1/ping").host("api.example.com").header("X-Forwarded-For", "198.51.100.9"))
+        assert plain.status == 307 && plain.header("Location") == .Some("https://api.example.com/v1/ping")
+        let ok: http.TestRes = srv.call(tls)
+        assert ok.status == 200 && ok.header("Access-Control-Allow-Origin") == .Some("https://app.example.com")
+        // The 429 carries CORS and security headers, so a browser can read it.
+        let limited: http.TestRes = srv.call(tls)
+        assert limited.status == 429 && limited.header("Retry-After") == .Some("60")
+        assert limited.header("Access-Control-Allow-Origin") == .Some("https://app.example.com") && limited.header("Cache-Control") == .Some("no-store")
+    }
+}

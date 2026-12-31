@@ -1,0 +1,7 @@
+/// `plasma.core`: the authenticated caller, shared by every plasma package and by the MCP SDK.
+/// It has no dependencies, so transport-free packages such as `mcp` can carry it.
+Package {
+    name: "plasma.core"
+    version: "0.1.0"
+    deps: []
+}

@@ -1,0 +1,112 @@
+/// Endpoint filters, .NET's `AddEndpointFilter` on an endpoint or a `MapGroup`: code that runs
+/// around chosen handlers, sees the request with its body, and may answer instead of the
+/// handler or change its answer. Rules attach filters by operation or route group, as
+/// rate-limit rules do.
+namespace plasma.harden
+
+/// The app's filters, by name. One layer holds them all and dispatches on `name`.
+pub service EndpointFilters {
+    /// Every filter name [[before]] and [[after]] understand, so rules naming another refuse to
+    /// start.
+    fn names() -> Vec<str>
+    /// Runs before the handler, after the body arrived. An answer stops there: the handler and
+    /// the filters after this one don't run.
+    fn before(name: str, meta: http.RequestMeta, req: http.Request) -> Option<http.Response>
+    /// Runs after the handler, or after a later filter answered instead, and may change the
+    /// answer.
+    fn after(name: str, meta: http.RequestMeta, req: http.Request, mut res: http.Response)
+}
+
+/// Attaches a filter to endpoints.
+@derive(Eq, Show)
+pub struct FilterRule {
+    /// The `@derive(http.Api)` operation this rule covers, or `""`.
+    pub operation: str = "",
+    /// The route group this rule covers, or `""`.
+    pub group: str = "",
+    pub filter: str,
+}
+
+/// `.AddEndpointFilter(...)` on the endpoint for `operation`.
+pub fn filter(operation: str, name: str) -> FilterRule {
+    FilterRule { operation: operation.clone(), filter: name.clone() }
+}
+
+/// `MapGroup(group).AddEndpointFilter(...)`: every endpoint under the path `group`.
+pub fn filter_group(group: str, name: str) -> FilterRule {
+    FilterRule { group: group.clone(), filter: name.clone() }
+}
+
+/// Runs each endpoint's filters around its handler. Group filters run before endpoint
+/// filters, shorter groups first, and filters at the same level in the order of their rules;
+/// [[EndpointFilters.after]] runs in the reverse order. Requests no endpoint matched, and
+/// requests refused from their head, don't reach filters. Streamed answers skip `after`.
+/// Refuses to start on a rule naming an operation, group or filter that doesn't exist.
+pub layer Filters(contract: http.ApiContract, rules: Vec<FilterRule>): http.Exchange needs { http.Exchange, EndpointFilters } fails { ConfigError } {
+    let plan: FilterPlan = filter_plan(contract, rules)?
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status != 200 { return http.Exchange.handle(meta, mut req, body) }
+        let .Some(route) = route_index(plan.routes, req) else { return http.Exchange.handle(meta, mut req, body) }
+        let chain: Vec<str> = plan.route_filters[route].clone()
+        if chain.is_empty() { return http.Exchange.handle(meta, mut req, body) }
+        // Filters that ran `before`, so only they run `after`.
+        let ran: u64 = 0
+        let answered: Option<http.Response> = .None
+        while ran < chain.len() {
+            let early: Option<http.Response> = EndpointFilters.before(chain[ran], meta, req)
+            ran += 1
+            if early is .Some(_) {
+                answered = early
+                break
+            }
+        }
+        let res: http.Response = match move answered {
+            .Some(r) => r,
+            .None => match http.Exchange.handle(meta, mut req, body) {
+                .Reply(r) => r,
+                other => return other,
+            },
+        }
+        // A filter that answered gets to see its own answer, as in .NET.
+        let i: u64 = ran
+        while i > 0 {
+            i -= 1
+            EndpointFilters.after(chain[i], meta, req, mut res)
+        }
+        http.Outcome.Reply(res)
+    }
+    ..
+}
+
+/// Each endpoint's filters, in the order they run, worked out once at startup.
+priv struct FilterPlan {
+    routes: Vec<(http.Method, str)>,
+    route_filters: Vec<Vec<str>>,
+}
+
+priv fn filter_plan(contract: http.ApiContract, rules: Vec<FilterRule>) -> FilterPlan needs { EndpointFilters } fails { ConfigError } {
+    let known: Vec<str> = EndpointFilters.names()
+    for r in rules {
+        check_names(contract, r.operation, r.group, "filter")?
+        if !known.contains(r.filter) { fail ConfigError { message: "filter rule names filter '${r.filter}', which EndpointFilters doesn't have" } }
+    }
+    let routes: Vec<(http.Method, str)> = []
+    let route_filters: Vec<Vec<str>> = []
+    for ep in contract.endpoints {
+        routes.push((ep.method, ep.path.clone()))
+        // (rank, rule order, filter): groups by length, then the operation's own filters.
+        let applying: Vec<(u64, u64, str)> = []
+        for j in 0u64..rules.len() {
+            let r: FilterRule = rules[j].clone()
+            if !covers(r.operation, r.group, ep) { continue }
+            let rank: u64 = if r.operation.is_empty() { r.group.len() } else { std.u64.MAX }
+            applying.push((rank, j, r.filter.clone()))
+        }
+        applying.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        let chain: Vec<str> = []
+        for a in applying { chain.push(a.2.clone()) }
+        route_filters.push(chain)
+    }
+    FilterPlan { routes, route_filters }
+}

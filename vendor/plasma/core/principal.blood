@@ -1,0 +1,100 @@
+/// The authenticated caller, shared by every plasma package and by the MCP SDK.
+namespace plasma.core
+
+/// The authenticated caller.
+///
+/// A subject is only unique within its scheme and issuer: an API key named `ada` and a token
+/// whose `sub` is `ada` are different callers. Key anything a caller owns on [[Principal.id]],
+/// not on `subject`.
+@derive(Eq, Show)
+pub struct Principal {
+    /// The `sub` claim, or the API key's name.
+    pub subject: str,
+    /// The scheme that authenticated it, such as `"Bearer"` or `"ApiKey"`.
+    pub scheme: str,
+    /// Who vouches for `subject`: a token's `iss`, or `""` for a scheme with one authority, such
+    /// as API keys.
+    pub issuer: str = "",
+    pub roles: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    /// Other claims, by name. A claim with several values appears once per value. A string is
+    /// its text; any other value is its JSON text, such as `true`, `42` or `{"a":1}`. JWT
+    /// schemes leave out `iss` and `sub`, which are `issuer` and `subject`, and `aud`, `exp`,
+    /// `nbf` and `iat`, which they already checked.
+    pub claims: Vec<(str, str)> = [],
+}
+
+/// JSON with the same member names, and each claim as a `[name, value]` pair:
+/// `{"subject":"ada","scheme":"Bearer","issuer":"…","roles":[],"scopes":[],"claims":[["tenant","acme"]]}`.
+impl std.Json for Principal {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: PrincipalJson = PrincipalJson {
+            subject: x.subject.clone(),
+            scheme: x.scheme.clone(),
+            issuer: x.issuer.clone(),
+            roles: x.roles.clone(),
+            scopes: x.scopes.clone(),
+            claims: [[c.0.clone(), c.1.clone()] for c in x.claims],
+        }
+        std.Json.to_json(w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Principal fails { std.json.Bad } {
+        Principal.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Principal fails { std.json.Bad } {
+        let start: u64 = at
+        let w: PrincipalJson = std.Json.from_json_at(bytes, mut at, depth)?
+        let claims: Vec<(str, str)> = []
+        for c in w.claims {
+            if c.len() != 2 { fail std.json.Bad { at: start, field: .Some("claims"), expected: "a [name, value] pair", found: .Other } }
+            claims.push((c[0].clone(), c[1].clone()))
+        }
+        Principal { subject: w.subject.clone(), scheme: w.scheme.clone(), issuer: w.issuer.clone(), roles: w.roles.clone(), scopes: w.scopes.clone(), claims }
+    }
+
+    fn absent() -> Principal fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Principal", found: .End }
+    }
+}
+
+@derive(std.Json)
+priv struct PrincipalJson {
+    subject: str
+    scheme: str
+    issuer: str = ""
+    roles: Vec<str> = []
+    scopes: Vec<str> = []
+    claims: Vec<Vec<str>> = []
+}
+
+/// A stable identifier for the caller: scheme, issuer and subject as a JSON array, such as
+/// `["Bearer","https://login.example.com","ada"]`. Two principals have the same id exactly when
+/// all three match.
+pub fn Principal.id(p: Principal) -> str {
+    let parts: Vec<str> = [p.scheme.clone(), p.issuer.clone(), p.subject.clone()]
+    std.json.encode(parts)
+}
+
+/// Whether the principal is in `role`.
+pub fn Principal.has_role(p: Principal, role: str) -> bool { p.roles.contains(role) }
+
+/// Whether the principal was granted `scope`.
+pub fn Principal.has_scope(p: Principal, scope: str) -> bool { p.scopes.contains(scope) }
+
+/// The first value of claim `name`.
+pub fn Principal.claim(p: Principal, name: str) -> Option<str> {
+    for c in p.claims {
+        if c.0 == name { return .Some(c.1.clone()) }
+    }
+    .None
+}
+
+/// Whether claim `name` has `value` among its values.
+pub fn Principal.has_claim(p: Principal, name: str, value: str) -> bool {
+    for c in p.claims {
+        if c.0 == name && c.1 == value { return true }
+    }
+    false
+}

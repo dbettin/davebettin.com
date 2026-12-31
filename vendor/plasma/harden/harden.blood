@@ -1,0 +1,95 @@
+/// Response hardening as `http.Exchange` middleware: [[Cors]] (.NET's `UseCors`) and
+/// [[SecurityHeaders]] (`UseHsts` plus the headers OWASP recommends for JSON APIs).
+namespace plasma.harden
+
+/// `UseCors(config)`: answers preflight requests and adds CORS headers to every answer,
+/// including `401` and `403` from `plasma.authz.Authorize`, so browsers can read them. Grants nothing
+/// until `config.allow_origins` lists an origin. Provide it after `plasma.authz.Authorize`, so preflights
+/// are answered without credentials.
+pub layer Cors(config: http.CorsConfig): http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.cors_preflight(config) is .Some(res) { return http.ExchangeHeadVerdict.Reply(res) }
+        match http.Exchange.check_head(meta, req) {
+            .Reply(res) => {
+                req.apply_cors(mut res, config)
+                http.ExchangeHeadVerdict.Reply(res)
+            },
+            other => other,
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match http.Exchange.handle(meta, mut req, body) {
+            .Reply(res) => {
+                req.apply_cors(mut res, config)
+                http.Outcome.Reply(res)
+            },
+            other => other,
+        }
+    }
+    ..
+}
+
+/// The headers [[SecurityHeaders]] adds to every answer that doesn't set them itself. Set a
+/// field to `""` to leave that header out.
+pub struct HeaderPolicy {
+    pub content_type_options: str = "nosniff",
+    pub frame_options: str = "DENY",
+    /// An API returns data, not documents: nothing may load from or frame it.
+    pub content_security_policy: str = "default-src 'none'; frame-ancestors 'none'",
+    pub referrer_policy: str = "no-referrer",
+    /// Responses can carry personal data, so shared caches must not keep them.
+    pub cache_control: str = "no-store",
+    pub cross_origin_resource_policy: str = "same-origin",
+    /// `Strict-Transport-Security`, off by default because it only belongs on HTTPS. Behind a
+    /// TLS-terminating proxy, set it to `"max-age=31536000; includeSubDomains"`.
+    pub strict_transport_security: str = "",
+}
+
+/// Adds `policy`'s headers to every answer, `404`s and refusals included.
+pub layer SecurityHeaders(policy: HeaderPolicy): http.Exchange needs { http.Exchange } {
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        // `with_header` consumes its head, so build one copy with every missing header.
+        // [[with_default]] skips invalid values, so the copy isn't refused part way.
+        let added: Result<http.ResponseHead, http.InvalidHeader> = try {
+            let next: http.ResponseHead = head.clone()
+            next = with_default(move next, head, "X-Content-Type-Options", policy.content_type_options)?
+            next = with_default(move next, head, "X-Frame-Options", policy.frame_options)?
+            next = with_default(move next, head, "Content-Security-Policy", policy.content_security_policy)?
+            next = with_default(move next, head, "Referrer-Policy", policy.referrer_policy)?
+            next = with_default(move next, head, "Cache-Control", policy.cache_control)?
+            next = with_default(move next, head, "Cross-Origin-Resource-Policy", policy.cross_origin_resource_policy)?
+            next = with_default(move next, head, "Strict-Transport-Security", policy.strict_transport_security)?
+            next
+        }
+        if added is .Ok(h) { head = h }
+        http.Exchange.on_send(meta, mut head)
+    }
+    ..
+}
+
+/// `next` with `name: value` added, unless `value` is empty or invalid or `head` already has
+/// `name`.
+priv fn with_default(move next: http.ResponseHead, head: http.ResponseHead, name: str, value: str) -> http.ResponseHead fails { http.InvalidHeader } {
+    if value.is_empty() || head.header(name).is_some() || (try http.validate_header_value(name, value)).is_err() { return next }
+    http.ResponseHead.with_header(move next, name, value)?
+}
+
+/// Whether a browser at `origin` may call a server: a loopback origin (`localhost`, `127.0.0.1`
+/// or `[::1]` on any port), or one listed in `allowed`. Refusing other origins blocks DNS
+/// rebinding attacks on a server that listens on loopback; the MCP endpoint refuses them with
+/// `403`.
+pub fn origin_allowed(origin: str, allowed: Vec<str>) -> bool {
+    if allowed.contains(origin) { return true }
+    let rest: str = if origin.starts_with("http://") {
+        origin[7..]
+    } else if origin.starts_with("https://") {
+        origin[8..]
+    } else {
+        return false
+    }
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest == host || rest.starts_with("$host:") { return true }
+    }
+    false
+}

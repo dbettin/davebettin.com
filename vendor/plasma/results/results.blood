@@ -1,0 +1,45 @@
+/// The error results .NET's `TypedResults` and Effect's `HttpApiError` predefine, for handler
+/// `fails` rows: `-> Todo fails { plasma.results.NotFound }` is .NET's `Results<Ok<Todo>, NotFound>`.
+/// Each answers an RFC 9457 problem with its status and no other detail.
+namespace plasma.results
+
+/// `400 Bad Request`. Prefer `plasma.validation.validate` when a field is wrong, which says which one.
+@derive(Copy, Eq, Show)
+pub struct BadRequest {}
+
+/// `403 Forbidden`, for checks only the handler can make, such as who owns a record.
+@derive(Copy, Eq, Show)
+pub struct Forbidden {}
+
+/// `404 Not Found`.
+@derive(Copy, Eq, Show)
+pub struct NotFound {}
+
+/// `409 Conflict`.
+@derive(Copy, Eq, Show)
+pub struct Conflict {}
+
+impl http.Status for BadRequest {
+    fn status(_e: Self) -> u16 { 400 }
+}
+
+impl http.Status for Forbidden {
+    fn status(_e: Self) -> u16 { 403 }
+}
+
+impl http.Status for NotFound {
+    fn status(_e: Self) -> u16 { 404 }
+}
+
+impl http.Status for Conflict {
+    fn status(_e: Self) -> u16 { 409 }
+}
+
+/// A `401` problem with `WWW-Authenticate: challenge` when `challenge` isn't empty.
+pub fn unauthorized(challenge: str) -> http.Response {
+    let res: http.Response = http.Response.status_problem(401)
+    if challenge.is_empty() { res } else { res.with_header("WWW-Authenticate", challenge) }
+}
+
+/// A `403` problem.
+pub fn forbidden() -> http.Response { http.Response.status_problem(403) }
