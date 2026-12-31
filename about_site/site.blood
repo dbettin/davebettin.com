@@ -79,7 +79,7 @@ priv fn profile() -> Profile {
                 linked("Model Context Protocol", "https://modelcontextprotocol.io"),
                 plain(". I write "),
                 linked("MCP Bits", "https://mcpbits.substack.com"),
-                plain(", a weekly rundown of what's going on in MCP land. And I built "),
+                plain(", a weekly technical rundown of the MCP spec, the SDKs, and the latest news and articles. And I built "),
                 linked("MCP spec yet?", "https://mcpspecyet.org"),
                 plain(", which shows the latest status of MCP proposals, extensions, SDKs and working groups."),
             ],
@@ -100,7 +100,7 @@ priv fn profile() -> Profile {
             ],
         ],
         mcp: [
-            Project { name: "MCP Bits", href: "https://mcpbits.substack.com", about: [plain("My weekly rundown of MCP news.")] },
+            Project { name: "MCP Bits", href: "https://mcpbits.substack.com", about: [plain("A weekly technical rundown of the MCP spec, the SDKs, and the latest news and articles.")] },
             Project { name: "MCP spec yet?", href: "https://mcpspecyet.org", about: [plain("The latest status of MCP proposals, extensions, SDKs and working groups.")] },
             Project { name: "A Bloody MCP SDK", href: "https://github.com/dbettin/bloody-mcp", about: [plain("MCP servers and clients in Blood. Passes the official conformance tests.")] },
         ],
