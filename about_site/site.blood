@@ -44,7 +44,7 @@ priv fn linked(text: str, href: str) -> Bit { Bit { text: text.clone(), href: hr
 priv struct Project {
     name: str,
     href: str,
-    about: str,
+    about: Vec<Bit>,
 }
 
 /// A place to find Dave: the name of its icon, the URL, and the label screen readers and tooltips
@@ -81,7 +81,7 @@ priv fn profile() -> Profile {
                 linked("MCP Bits", "https://mcpbits.substack.com"),
                 plain(", a weekly rundown of what's going on in MCP land. And I built "),
                 linked("MCP spec yet?", "https://mcpspecyet.org"),
-                plain(", which shows where every part of the spec is at."),
+                plain(", which shows the latest status of MCP proposals, extensions, SDKs and working groups."),
             ],
             [
                 plain("Lately I've been hacking on "),
@@ -94,29 +94,26 @@ priv fn profile() -> Profile {
                 linked("tour", "https://tour.blooddocs.dev"),
                 plain(", a "),
                 linked("lab", "https://lab.blooddocs.dev"),
-                plain(" for running code in your browser, and the whole standard library. Oh, and "),
+                plain(" for running code in your browser, and the whole standard library. And "),
                 linked("Blood Vials", "https://blooddocs.dev/packages/"),
                 plain(", the Blood package browser."),
             ],
         ],
         mcp: [
-            Project { name: "MCP Bits", href: "https://mcpbits.substack.com", about: "My weekly rundown of MCP news." },
-            Project { name: "MCP spec yet?", href: "https://mcpspecyet.org", about: "Where every MCP feature is at, and which SDKs support it." },
-            Project { name: "A Bloody MCP SDK", href: "https://github.com/dbettin/bloody-mcp", about: "MCP servers and clients in Blood. Passes the official conformance tests." },
-            Project { name: "Bloody MCP docs", href: "https://mcp.blooddocs.dev", about: "Guides and API docs for the SDK." },
-            Project { name: "Blood Docs MCP server", href: "https://blooddocs.dev/mcp.html", about: "Hook your agent up to the Blood docs." },
+            Project { name: "MCP Bits", href: "https://mcpbits.substack.com", about: [plain("My weekly rundown of MCP news.")] },
+            Project { name: "MCP spec yet?", href: "https://mcpspecyet.org", about: [plain("The latest status of MCP proposals, extensions, SDKs and working groups.")] },
+            Project { name: "A Bloody MCP SDK", href: "https://github.com/dbettin/bloody-mcp", about: [plain("MCP servers and clients in Blood. Passes the official conformance tests.")] },
         ],
         blood: [
-            Project { name: "Blood Docs", href: "https://blooddocs.dev", about: "Unofficial Blood docs: a tour, the standard library and tested examples." },
-            Project { name: "Blood tour", href: "https://tour.blooddocs.dev", about: "Bite-size lessons you can edit and run." },
-            Project { name: "Blood Lab", href: "https://lab.blooddocs.dev", about: "Write and run Blood right in your browser." },
-            Project { name: "Blood Vials", href: "https://blooddocs.dev/packages/", about: "Dig through 16,000+ Blood packages." },
-            Project { name: "hemopedia", href: "https://github.com/dbettin/hemopedia", about: "API docs for any Blood project." },
+            Project { name: "Blood Docs", href: "https://blooddocs.dev", about: [plain("Unofficial Blood docs: a tour, the standard library, tested examples and an "), linked("MCP server", "https://blooddocs.dev/mcp.html"), plain(".")] },
+            Project { name: "Blood tour", href: "https://tour.blooddocs.dev", about: [plain("Bite-size lessons you can edit and run.")] },
+            Project { name: "Blood Lab", href: "https://lab.blooddocs.dev", about: [plain("Write and run Blood right in your browser.")] },
+            Project { name: "Blood Vials", href: "https://blooddocs.dev/packages/", about: [plain("Dig through 16,000+ Blood packages.")] },
+            Project { name: "hemopedia", href: "https://github.com/dbettin/hemopedia", about: [plain("API docs for any Blood project.")] },
         ],
         links: [
             Link { file: "github", href: "https://github.com/dbettin", label: "GitHub" },
             Link { file: "x", href: "https://x.com/dbettin", label: "X" },
-            Link { file: "bluesky", href: "https://bsky.app/profile/dbettin.bsky.social", label: "Bluesky" },
             Link { file: "linkedin", href: "https://www.linkedin.com/in/dave-bettin-5381511/", label: "LinkedIn" },
             Link { file: "substack", href: "https://substack.com/@davebettin", label: "Substack" },
             Link { file: "tagnifi", href: "https://tagnifi.com", label: "TagniFi" },
@@ -171,9 +168,7 @@ priv fn memo(mut v: web.View<web.NoMsg>, p: Profile) {
     v.h2 { v => v.text("About") }
     for para in p.bio {
         v.p { v =>
-            for b in para {
-                if b.href == "" { v.text(b.text) } else { v.a(b.href) { v => v.text(b.text) } }
-            }
+            bits(mut v, para)
         }
     }
     v.hr()
@@ -202,6 +197,13 @@ priv fn memo(mut v: web.View<web.NoMsg>, p: Profile) {
     }
 }
 
+/// Runs of text, each a link when it has an `href`.
+priv fn bits(mut v: web.View<web.NoMsg>, list: Vec<Bit>) {
+    for b in list {
+        if b.href == "" { v.text(b.text) } else { v.a(b.href) { v => v.text(b.text) } }
+    }
+}
+
 /// One group of projects, under a heading other pages can link to as `#id`.
 priv fn projects(mut v: web.View<web.NoMsg>, id: str, title: str, list: Vec<Project>) {
     v.h3 { v =>
@@ -214,7 +216,10 @@ priv fn projects(mut v: web.View<web.NoMsg>, id: str, title: str, list: Vec<Proj
         for pr in list {
             v.li { v =>
                 v.a(pr.href) { v => v.text(pr.name) }
-                v.span { v => v.text(" - ${pr.about}") }
+                v.span { v =>
+                    v.text(" - ")
+                    bits(mut v, pr.about)
+                }
             }
         }
     }

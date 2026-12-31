@@ -1,3 +1,4 @@
-github, x, bluesky, substack, mcp: Simple Icons (CC0, see LICENSE-simple-icons.md), titles removed.
+github, x, substack, mcp: Simple Icons (CC0, see LICENSE-simple-icons.md), titles removed.
 blood: the drop from Blood's logo (github.com/anomalyco/blood, MIT).
-linkedin, tagnifi: drawn for this site.
+tagnifi: TagniFi's own favicon (tagnifi.com/favicon.png), used to link to TagniFi.
+linkedin: drawn for this site.
