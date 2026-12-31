@@ -23,3 +23,7 @@ Then open http://localhost:8000.
 ## Hosting
 
 The site runs on an [exe.dev](https://exe.dev) VM as a systemd service on port 8000, which exe.dev serves over HTTPS.
+
+## License
+
+[MIT](LICENSE). The Space Mono font is under the SIL Open Font License (`about_site/static/fonts/OFL-space-mono.txt`), and the icons keep the licenses listed in `about_site/static/icons/SOURCES.txt`.
