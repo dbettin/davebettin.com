@@ -95,8 +95,8 @@ priv fn profile() -> Profile {
                 plain(", a "),
                 linked("lab", "https://lab.blooddocs.dev"),
                 plain(" for running code in your browser, and the whole standard library. And "),
-                linked("Blood Vials", "https://blooddocs.dev/packages/"),
-                plain(", the Blood package browser."),
+                linked("Blood Vials", "https://vials.blooddocs.dev"),
+                plain(", the Blood package browser, with generated API docs for every package."),
             ],
         ],
         mcp: [
@@ -108,8 +108,7 @@ priv fn profile() -> Profile {
             Project { name: "Blood Docs", href: "https://blooddocs.dev", about: [plain("Unofficial Blood docs: a tour, the standard library, tested examples and an "), linked("MCP server", "https://blooddocs.dev/mcp.html"), plain(".")] },
             Project { name: "Blood tour", href: "https://tour.blooddocs.dev", about: [plain("Bite-size lessons you can edit and run.")] },
             Project { name: "Blood Lab", href: "https://lab.blooddocs.dev", about: [plain("Write and run Blood right in your browser.")] },
-            Project { name: "Blood Vials", href: "https://blooddocs.dev/packages/", about: [plain("Dig through 16,000+ Blood packages.")] },
-            Project { name: "Bloodroot", href: "https://bloodroot.blooddocs.dev", about: [plain("API docs for any Blood project.")] },
+            Project { name: "Blood Vials", href: "https://vials.blooddocs.dev", about: [plain("The Blood package browser: dig through 16,000+ packages, with generated API docs for each.")] },
         ],
         links: [
             Link { file: "github", href: "https://github.com/dbettin", label: "GitHub" },
