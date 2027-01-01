@@ -109,7 +109,7 @@ priv fn profile() -> Profile {
             Project { name: "Blood tour", href: "https://tour.blooddocs.dev", about: [plain("Bite-size lessons you can edit and run.")] },
             Project { name: "Blood Lab", href: "https://lab.blooddocs.dev", about: [plain("Write and run Blood right in your browser.")] },
             Project { name: "Blood Vials", href: "https://blooddocs.dev/packages/", about: [plain("Dig through 16,000+ Blood packages.")] },
-            Project { name: "hemopedia", href: "https://github.com/dbettin/hemopedia", about: [plain("API docs for any Blood project.")] },
+            Project { name: "Bloodroot", href: "https://bloodroot.blooddocs.dev", about: [plain("API docs for any Blood project.")] },
         ],
         links: [
             Link { file: "github", href: "https://github.com/dbettin", label: "GitHub" },
