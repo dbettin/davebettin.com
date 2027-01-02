@@ -85,9 +85,9 @@ priv fn profile() -> Profile {
             ],
             [
                 plain("Lately I've been hacking on "),
-                linked("Blood", "https://github.com/anomalyco/blood"),
+                linked("Blood", "https://blood-lang.org"),
                 plain(". I wrote "),
-                linked("A Bloody MCP SDK", "https://github.com/dbettin/bloody-mcp"),
+                linked("A Bloody MCP SDK", "https://mcp.blooddocs.dev"),
                 plain(", and I run "),
                 linked("Blood Docs", "https://blooddocs.dev"),
                 plain(": unofficial docs with a "),
@@ -102,7 +102,7 @@ priv fn profile() -> Profile {
         mcp: [
             Project { name: "MCP Bits", href: "https://mcpbits.substack.com", about: [plain("A weekly technical rundown of the MCP spec, the SDKs, and the latest news and articles.")] },
             Project { name: "MCP spec yet?", href: "https://mcpspecyet.org", about: [plain("The latest status of MCP proposals, extensions, SDKs and working groups.")] },
-            Project { name: "A Bloody MCP SDK", href: "https://github.com/dbettin/bloody-mcp", about: [plain("MCP servers and clients in Blood. Passes the official conformance tests.")] },
+            Project { name: "A Bloody MCP SDK", href: "https://mcp.blooddocs.dev", about: [plain("MCP servers and clients in Blood. Passes the official conformance tests.")] },
         ],
         blood: [
             Project { name: "Blood Docs", href: "https://blooddocs.dev", about: [plain("Unofficial Blood docs: a tour, the standard library, tested examples and an "), linked("MCP server", "https://blooddocs.dev/mcp.html"), plain(".")] },
