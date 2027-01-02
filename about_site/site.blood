@@ -61,9 +61,9 @@ priv fn profile() -> Profile {
         tagline: "Co-founder and CTO of TagniFi. I also work on various MCP projects.",
         bio: [
             [
-                plain("I co-founded "),
+                plain("I'm the co-founder and CTO of "),
                 linked("TagniFi", "https://tagnifi.com"),
-                plain(" and I'm the CTO there. We sell data and tools that help business valuation and PE firms value companies: "),
+                plain(". We sell data and tools that help business valuation and PE firms value companies: "),
                 linked("Search", "https://tagnifi.com/search"),
                 plain(", "),
                 linked("Spread", "https://tagnifi.com/spread"),
