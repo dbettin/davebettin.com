@@ -1,0 +1,5 @@
+/// The memo's "updated" date. Each deploy on the VM rewrites this file with the date of the commit it
+/// builds, so the value here only shows in local builds.
+namespace about_site
+
+priv const UPDATED: str = "2027-01-02"

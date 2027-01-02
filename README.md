@@ -24,7 +24,7 @@ Then open http://localhost:8000.
 
 The site runs on an [exe.dev](https://exe.dev) VM as a systemd service on port 8000, which exe.dev serves over HTTPS.
 
-Pushing to `master` deploys it. Every minute a timer on the VM checks this repo, and when `master` has moved it builds the new commit and swaps it in. If the new build doesn't answer, the VM puts the previous one back. A deploy takes about a minute, and `journalctl -u davebettin-deploy` on the VM shows how it went.
+Pushing to `master` deploys it. Every minute a timer on the VM checks this repo, and when `master` has moved it builds the new commit and swaps it in. Before building, it writes the commit's date into `about_site/updated.blood`, so the memo's "updated" line always shows when the site last changed. If the new build doesn't answer, the VM puts the previous one back. A deploy takes about a minute, and `journalctl -u davebettin-deploy` on the VM shows how it went.
 
 ## License
 
