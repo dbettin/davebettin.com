@@ -153,7 +153,7 @@ priv fn memo(mut v: web.View<web.NoMsg>, p: Profile) {
             }
             memo_row(mut v, "what", p.tagline)
             memo_row(mut v, "site", "davebettin.com")
-            memo_row(mut v, "updated", "2026-12-31")
+            memo_row(mut v, "updated", "2027-01-02")
             v.tr { v =>
                 v.td { v => v.text("see") }
                 v.td { v =>
