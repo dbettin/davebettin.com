@@ -75,9 +75,9 @@ priv fn profile() -> Profile {
                 plain("Home is the Portland, Oregon metro area, with the best wife around. I'm also a dad to five kids."),
             ],
             [
-                plain("I work on MCP, the "),
+                plain("I think the future of AI agents runs through MCP, the "),
                 linked("Model Context Protocol", "https://modelcontextprotocol.io"),
-                plain(". I write "),
+                plain(", so I build projects that support it. I write "),
                 linked("MCP Bits", "https://mcpbits.substack.com"),
                 plain(", a weekly technical rundown of the MCP spec, the SDKs, and the latest news and articles. And I built "),
                 linked("MCP spec yet?", "https://mcpspecyet.org"),

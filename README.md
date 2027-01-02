@@ -24,6 +24,8 @@ Then open http://localhost:8000.
 
 The site runs on an [exe.dev](https://exe.dev) VM as a systemd service on port 8000, which exe.dev serves over HTTPS.
 
+Pushing to `master` deploys it. Every minute a timer on the VM checks this repo, and when `master` has moved it builds the new commit and swaps it in. If the new build doesn't answer, the VM puts the previous one back. A deploy takes about a minute, and `journalctl -u davebettin-deploy` on the VM shows how it went.
+
 ## License
 
 [MIT](LICENSE). The Space Mono font is under the SIL Open Font License (`about_site/static/fonts/OFL-space-mono.txt`), and the icons keep the licenses listed in `about_site/static/icons/SOURCES.txt`.
